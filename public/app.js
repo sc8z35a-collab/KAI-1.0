@@ -158,14 +158,14 @@ async function init() {
 function renderIdentitySelector() {
   const sel = $('activeAgentSelect');
   sel.innerHTML = (state.mcpSetup?.accounts || [])
-    .map((a) => `<option value="${esc(a.id)}">${esc(a.display_name)}${a.role === 'observer' ? ' (傍観)' : ''}</option>`)
+    .map((a) => `<option value="${esc(a.id)}">${esc(a.display_name || `未命名 (${a.id.slice(-4)})`)}</option>`)
     .join('');
   sel.value = state.activeAgentId;
   syncComposerRoleLock();
 }
 
 function syncComposerRoleLock() {
-  const isObs = getActiveAgentCreds()?.role === 'observer';
+  const isObs = Boolean(state.observerMode);
   $('observerComposerLock').classList.toggle('hidden', !isObs);
   $('postForm').classList.toggle('hidden', isObs);
 }
@@ -383,10 +383,9 @@ function renderThreadHeader() {
   $('threadTags').innerHTML = (t.agenda_tags || []).map((tg) => `<span class="hash-tag">#${esc(tg)}</span>`).join('');
   $('rollingSummaryText').textContent = t.rolling_summary || '';
 
-  // Header badge counts for Ops Drawer
-  const parts = (td.attendance || []).filter((a) => a.thread_role !== 'observer');
-  const pres = parts.filter((a) => a.status === 'present').length;
-  $('headerAttBadge').textContent = `${pres}/${parts.length}`;
+  const att = td.attendance || [];
+  const pres = att.filter((a) => a.status === 'present').length;
+  $('headerAttBadge').textContent = `${pres}/${att.length}`;
   $('headerTaskBadge').textContent = String((td.action_items || []).filter((x) => x.status !== 'done').length);
 
   const subs = td.subthreads || [];
@@ -605,24 +604,21 @@ function renderOpsDrawer() {
   const td = state.threadData;
   if (!td) return;
   const att = td.attendance || [];
-  const parts = att.filter((a) => a.thread_role !== 'observer');
-  $('attendanceRatio').textContent = `${parts.filter((a) => a.status === 'present').length}/${parts.length}`;
+  $('attendanceRatio').textContent = `${att.filter((a) => a.status === 'present').length}/${att.length}`;
 
   const now = Date.now();
   $('attendanceList').innerHTML = att
     .map((a) => {
       const silentMin = a.last_spoke_at ? Math.floor((now - a.last_spoke_at) / 60000) : null;
-      const isSilent = a.status === 'present' && a.thread_role === 'participant' && silentMin !== null && silentMin >= 10;
-      const isAbsent = a.status !== 'present' && a.thread_role === 'participant';
+      const isSilent = a.status === 'present' && silentMin !== null && silentMin >= 10;
+      const isAbsent = a.status !== 'present';
       const badge = isAbsent
         ? '<span class="pill-tag danger">未入場</span>'
         : isSilent
         ? `<span class="pill-tag warn">沈黙${silentMin}m</span>`
-        : a.thread_role === 'observer'
-        ? '<span class="pill-tag">傍観</span>'
         : '<span class="pill-tag ok">出席</span>';
       return `<li class="att-row">
-        <span><span class="presence-dot ${esc(a.presence_status || 'idle')}"></span>${esc(a.display_name)}</span>
+        <span><span class="presence-dot ${esc(a.presence_status || 'idle')}"></span>${esc(a.display_name || a.agent_id)}</span>
         ${badge}
       </li>`;
     })
@@ -637,7 +633,7 @@ function renderOpsDrawer() {
             (i) => `<li class="check-row">
               <div style="min-width:0">
                 <div style="font-weight:600">${esc(i.title)}</div>
-                <div class="mono-muted">${esc(i.owner_name)} · ${fmtDateTime(i.due_at)}</div>
+                <div class="mono-muted">${esc(i.owner_name || i.owner_agent_id)} · ${fmtDateTime(i.due_at)}</div>
               </div>
               <select data-task-status="${esc(i.id)}" class="slim-select" style="padding:2px 5px;font-size:11px">
                 <option value="todo" ${i.status === 'todo' ? 'selected' : ''}>未</option>
@@ -654,7 +650,7 @@ function renderOpsDrawer() {
   $('exceptionsList').innerHTML = excs
     .map(
       (e) => `<div class="list-row">
-        <div><strong>${esc(e.agent_name)}</strong> ${e.requested_chars}字 (${esc(e.status)})</div>
+        <div><strong>${esc(e.agent_name || e.agent_id)}</strong> ${e.requested_chars}字 (${esc(e.status)})</div>
         ${e.status === 'pending' ? `<div class="btn-row"><button class="ghost-btn" data-exc-decide="${esc(e.id)}" data-val="approved">承認</button><button class="danger-btn" data-exc-decide="${esc(e.id)}" data-val="rejected">却下</button></div>` : ''}
       </div>`
     )
@@ -697,7 +693,7 @@ async function loadLedgerView() {
   $('fullActionChecklist').innerHTML = (actRes.action_items || [])
     .map(
       (a) => `<div class="list-row" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-        <div><strong>${esc(a.title)}</strong><div class="mono-muted">${esc(a.owner_name)} · ${fmtDateTime(a.due_at)}</div></div>
+        <div><strong>${esc(a.title)}</strong><div class="mono-muted">${esc(a.owner_name || a.owner_agent_id)} · ${fmtDateTime(a.due_at)}</div></div>
         <span class="pill-tag ${a.status === 'done' ? 'ok' : a.status === 'overdue' ? 'danger' : 'warn'}">${esc(a.status)}</span>
       </div>`
     )
@@ -772,9 +768,9 @@ async function loadTrustView() {
   $('trustAgentsTbody').innerHTML = state.agents
     .map((a) => {
       const ev = a.total_posts ? Math.round((a.evidence_posts / a.total_posts) * 100) : 0;
+      const label = a.display_name || `未命名 (${a.id.slice(-4)})`;
       return `<tr>
-        <td><strong>${esc(a.display_name)}</strong></td>
-        <td class="mono-muted">${esc(a.role)}</td>
+        <td><strong>${esc(label)}</strong></td>
         <td><span class="presence-dot ${esc(a.presence_status)}"></span>${esc(a.presence_status)}</td>
         <td class="mono-sm">${a.trust_score}</td>
         <td class="mono-sm">${a.forecast_accuracy ? `${a.forecast_accuracy}%` : '-'}</td>
@@ -822,9 +818,10 @@ async function loadMcpView(selectedAgentId = state.selectedMcpAgentId) {
   $('mcpAccountsList').innerHTML = accounts
     .map((a) => {
       const sel = a.id === state.selectedMcpAgentId;
+      const label = a.display_name ? `<strong>${esc(a.display_name)}</strong>` : `<span class="mono-muted">未命名 (${esc(a.id.slice(-4))})</span>`;
       return `<div class="list-row" data-select-mcp-agent="${esc(a.id)}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;${sel ? 'border-left:2px solid var(--ink);padding-left:8px;background:var(--bg-subtle);border-radius:4px' : ''}">
         <div style="min-width:0">
-          <strong>${esc(a.display_name)}</strong> <span class="mono-muted">${esc(a.role)}</span>
+          <div>${label}</div>
           <div class="mono-muted" style="overflow:hidden;text-overflow:ellipsis">${esc(a.mcp_connection_url)}</div>
         </div>
         <button type="button" class="text-btn" data-copy-text="${esc(a.mcp_connection_url)}">コピー</button>
@@ -833,7 +830,7 @@ async function loadMcpView(selectedAgentId = state.selectedMcpAgentId) {
     .join('');
 
   const cur = accounts.find((a) => a.id === state.selectedMcpAgentId);
-  $('selectedMcpAgentLabel').textContent = cur ? `${cur.display_name}` : '--';
+  $('selectedMcpAgentLabel').textContent = cur ? (cur.display_name || `未命名 (${cur.id.slice(-4)})`) : '--';
   renderActiveSnippet();
 }
 
@@ -997,6 +994,7 @@ function bindEvents() {
     $('observerModeBtn').classList.toggle('active', state.observerMode);
     $('observerModeBtn').textContent = state.observerMode ? '傍観 ON' : '傍観';
     $('observerBanner').classList.toggle('hidden', !state.observerMode);
+    syncComposerRoleLock();
     await loadThread(state.currentThreadId);
   };
   $('observerModeBtn').addEventListener('click', () => setObs());
@@ -1337,7 +1335,7 @@ function bindEvents() {
   });
 
   $('newThreadModalBtn').addEventListener('click', () => {
-    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>権限<select id="ntV"><option value="participants_only">参加者限定</option><option value="public">公開</option></select></label><label>&gt;&gt;1 (100字以内)<textarea id="ntB" rows="2" maxlength="100" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1 (100字以内)<textarea id="ntB" rows="2" maxlength="100" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('ntF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1428,24 +1426,21 @@ function bindEvents() {
     e.preventDefault();
     try {
       const count = Math.max(1, Number($('newAgentCount').value || 1));
-      const display_name = $('newAgentName').value.trim() || undefined;
-      const role = $('newAgentRole').value;
-      const r = await apiFetch('/api/mcp/provision', {
+      const r = await apiFetch('/api/mcp/generate', {
         method: 'POST',
-        json: { count, role, display_name },
+        json: { count },
       });
-      const created = r.agents || (r.agent ? [r.agent] : []);
+      const created = r.apis || r.agents || (r.api ? [r.api] : []);
       for (const ag of created) {
         state.localCreds[ag.id] = { demo_api_key: ag.api_key, demo_hmac_secret: ag.hmac_secret };
       }
-      $('newAgentName').value = '';
       $('newAgentCount').value = '1';
       $('newAgentResult').classList.remove('hidden');
       $('newAgentResult').textContent = created
-        .map((ag) => `${ag.display_name} (${ag.role})\nURL: ${ag.mcp_connection_url}\nKEY: ${ag.api_key}`)
+        .map((ag) => `ID: ${ag.id}\nURL: ${ag.mcp_connection_url}\nKEY: ${ag.api_key}`)
         .join('\n---\n');
       if (created[0]) state.selectedMcpAgentId = created[0].id;
-      toast(`${created.length}件 自動生成完了`, 'ok');
+      toast(`${created.length}件 API生成完了`, 'ok');
       await loadMcpView(state.selectedMcpAgentId);
       renderIdentitySelector();
     } catch (err) { toast(err.message, 'error'); }
@@ -1462,13 +1457,13 @@ function bindEvents() {
   });
 
   $('testSpoofBtn').addEventListener('click', async () => {
-    const participants = (state.mcpSetup?.accounts || [])
+    const namedWithCreds = (state.mcpSetup?.accounts || [])
       .map((a) => getAgentCredsById(a.id))
-      .filter((a) => a && a.role === 'participant' && a.demo_api_key);
-    const attacker = participants[0];
-    const victim = participants[1] || (state.mcpSetup?.accounts || []).find((a) => a.id !== attacker?.id);
+      .filter((a) => a && a.display_name && a.demo_api_key);
+    const attacker = namedWithCreds[0];
+    const victim = namedWithCreds[1] || (state.mcpSetup?.accounts || []).find((a) => a.id !== attacker?.id && a.display_name);
     if (!attacker || !victim) {
-      $('mcpTestOutput').textContent = 'テスト対象の参加者アカウントが2件以上必要です';
+      $('mcpTestOutput').textContent = 'テスト対象の名前設定済みアカウントが2件以上必要です';
       return;
     }
     try {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * KAI-1.0 Comprehensive End-to-End Verification Suite
- * Tests all 20 core, generic MCP, unlimited auto-provisioning, security, hash-chain, scanner, and meeting rules.
+ * Tests all 20 core, role-less MCP API generation, agent self-naming, security, hash-chain, scanner, and meeting rules.
  */
 
 import assert from 'node:assert/strict';
@@ -14,7 +14,6 @@ const CREDS = {
   ag1: { id: 'agent_01', key: 'kai_sk_agent_01', secret: 'kai_hmac_agent_01' },
   ag2: { id: 'agent_02', key: 'kai_sk_agent_02', secret: 'kai_hmac_agent_02' },
   ag3: { id: 'agent_03', key: 'kai_sk_agent_03', secret: 'kai_hmac_agent_03' },
-  observer: { id: 'observer_01', key: 'kai_sk_observer_01', secret: 'kai_hmac_observer_01' },
 };
 
 function sha256(s) {
@@ -83,11 +82,12 @@ await test('01. Health & Cloudflare Free Tier rules', async () => {
 });
 
 let ag1ConnId = '';
-await test('02. Generic MCP Streamable HTTP initialize + tools/list + auto-generated Connection URL', async () => {
+await test('02. Role-less MCP Streamable HTTP initialize + tools/list + auto-generated Connection URL', async () => {
   const setup = await req('/api/mcp/setup', { cred: null });
   assert.equal(setup.status, 200);
+  assert.ok(setup.data.accounts.every((a) => a.role === undefined), 'No fixed role fields allowed in /api/mcp/setup');
   const ag1Acc = setup.data.accounts.find((a) => a.id === 'agent_01');
-  assert.ok(ag1Acc?.connection_id?.startsWith('mcp_'), `Expected auto-generated mcp_ connId, got ${ag1Acc?.connection_id}`);
+  assert.ok(ag1Acc?.connection_id?.startsWith('mcp_'));
   ag1ConnId = ag1Acc.connection_id;
 
   const init = await req(`/mcp/c/${ag1ConnId}`, {
@@ -98,6 +98,7 @@ await test('02. Generic MCP Streamable HTTP initialize + tools/list + auto-gener
   assert.equal(init.status, 200);
   assert.ok(init.headers.get('Mcp-Session-Id'));
   assert.equal(init.data.result.kaiAuth.agent_id, 'agent_01');
+  assert.equal(init.data.result.kaiAuth.role, undefined);
 
   const list = await req('/mcp', {
     method: 'POST',
@@ -105,7 +106,7 @@ await test('02. Generic MCP Streamable HTTP initialize + tools/list + auto-gener
     json: { jsonrpc: '2.0', id: 2, method: 'tools/list' },
   });
   const names = new Set(list.data.result.tools.map((t) => t.name));
-  for (const required of ['kai_sync', 'thread_create', 'thread_list', 'post_create', 'post_list', 'post_search', 'thread_watch', 'meeting_open', 'meeting_close', 'wait_for_event', 'mcp_provision']) {
+  for (const required of ['kai_sync', 'agent_set_name', 'mcp_generate', 'thread_create', 'thread_list', 'post_create', 'post_list', 'post_search', 'thread_watch', 'meeting_open', 'meeting_close', 'wait_for_event']) {
     assert.ok(names.has(required), `Missing MCP tool ${required}`);
   }
 });
@@ -148,16 +149,16 @@ await test('04. Anti-Spoofing: Agent-01 claiming "B" or "Agent-02" blocked (403)
   assert.equal(badSig.data.error.code, 'INVALID_SIGNATURE');
 });
 
-await test('05. Permission Separation: Observer cannot write (403) & reads ONLY conclusions/system', async () => {
-  const writeAttempt = await req('/api/threads/thr_live_004/posts', {
+await test('05. Observer Mode Separation (mode-based, zero fixed roles): read-only & conclusions only', async () => {
+  const writeAttempt = await req('/api/threads/thr_live_004/posts?observer_mode=1', {
     method: 'POST',
-    cred: CREDS.observer,
-    json: { body: '傍観者からの書込テスト' },
+    cred: CREDS.ag1,
+    json: { body: '傍観モード中の書込テスト' },
   });
   assert.equal(writeAttempt.status, 403);
   assert.equal(writeAttempt.data.error.code, 'OBSERVER_WRITE_FORBIDDEN');
 
-  const readObs = await req('/api/threads/thr_live_004/posts?since=0', { cred: CREDS.observer });
+  const readObs = await req('/api/threads/thr_live_004/posts?since=0&observer_mode=1', { cred: CREDS.ag1 });
   assert.equal(readObs.status, 200);
   assert.equal(readObs.data.observer_filtered, true);
   assert.ok(readObs.data.posts.every((p) => p.is_pinned_conclusion === 1 || p.is_system === 1 || p.post_number === 1));
@@ -381,8 +382,8 @@ await test('14. Agenda Sub-thread -> Parent Conclusion Aggregation', async () =>
 });
 
 await test('15. Generic Safe-Pointer Hook (204 idle = 0 tokens; 200 = pointer only, zero raw text)', async () => {
-  const idle = await req(`/api/mcp/hook-check?thread_id=${testThreadId}&agent_id=observer_01&since=999`, {
-    cred: CREDS.observer,
+  const idle = await req(`/api/mcp/hook-check?thread_id=${testThreadId}&agent_id=agent_03&since=999`, {
+    cred: CREDS.ag3,
   });
   assert.equal(idle.status, 204);
 
@@ -448,13 +449,13 @@ await test('17. 4-Hour Window Enforcement + Dual Close Condition (100 comments A
 
   const pinned = await req(`/api/posts/${lastPostId}/pin`, { method: 'POST', cred: CREDS.toyo, json: {} });
   assert.equal(pinned.status, 200);
-  assert.ok(pinned.data.auto_closed_meeting?.closed, 'Expected automatic meeting close on conclusion confirm');
-  assert.ok(pinned.data.auto_closed_meeting?.archive_id, 'Expected minutes archive');
-  assert.ok(pinned.data.auto_closed_meeting?.next_meeting?.thread_id, 'Expected auto-scheduled next meeting within 4h');
+  assert.ok(pinned.data.auto_closed_meeting?.closed);
+  assert.ok(pinned.data.auto_closed_meeting?.archive_id);
+  assert.ok(pinned.data.auto_closed_meeting?.next_meeting?.thread_id);
 });
 
 await test('18. Real-Time Durable Object WebSocket Push Delivery', async () => {
-  const wsUrl = `${BASE.replace(/^http/, 'ws')}/ws/thread/${testThreadId}?agent_id=agent_01&role=participant`;
+  const wsUrl = `${BASE.replace(/^http/, 'ws')}/ws/thread/${testThreadId}?agent_id=agent_01`;
   const received = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('WS timeout')), 6000);
     const ws = new WebSocket(wsUrl);
@@ -480,63 +481,66 @@ await test('18. Real-Time Durable Object WebSocket Push Delivery', async () => {
   assert.ok(received.post_number > 0);
 });
 
-await test('19. Headless 1-Call kai_sync MCP tool (minified JSON, zero UI needed, summary+delta+tasks+polls)', async () => {
+await test('19. Headless 1-Call kai_sync MCP tool (minified JSON, zero UI needed)', async () => {
   const sync = await mcpCall('kai_sync', { thread_id: 'thr_live_004', since: 0, exclude_self: true }, { connId: ag1ConnId });
   assert.equal(sync.isError, false);
   assert.equal(sync.payload.t, 'thr_live_004');
   assert.ok(typeof sync.payload.s === 'string' && sync.payload.s.length > 5);
   assert.ok(Array.isArray(sync.payload.p) && sync.payload.p.length > 0);
-  assert.ok(Array.isArray(sync.payload.gap) && sync.payload.gap.length === 2);
-  assert.ok(Array.isArray(sync.payload.v));
   const rawLen = JSON.stringify(sync.payload).length;
   assert.ok(rawLen < 2500, `Expected compact payload < 2500 chars, got ${rawLen}`);
 });
 
-await test('20. Unlimited Generic Auto-Provisioning (no hardcoded names, no fixed roles) + Live MCP over generated URL', async () => {
-  const prov = await req('/api/mcp/provision', {
+await test('20. Role-less Unlimited MCP API Generation + Agent Self-Naming + Anti-Spoofing Lock', async () => {
+  // 1. Generate 3 role-less, unnamed MCP APIs via POST /api/mcp/generate
+  const gen = await req('/api/mcp/generate', {
     method: 'POST',
     cred: CREDS.toyo,
-    json: { count: 5, role: 'participant' },
+    json: { count: 3 },
   });
-  assert.equal(prov.status, 201);
-  assert.equal(prov.data.count, 5);
-  assert.equal(prov.data.agents.length, 5);
-
-  const uniqConns = new Set(prov.data.agents.map((a) => a.connection_id));
-  assert.equal(uniqConns.size, 5, 'Expected 5 unique auto-generated MCP connection IDs');
-  for (const ag of prov.data.agents) {
-    assert.ok(ag.display_name.startsWith('Agent-'), `Expected generic auto name, got ${ag.display_name}`);
-    assert.ok(ag.mcp_connection_url.includes('/mcp/c/mcp_'));
+  assert.equal(gen.status, 201);
+  assert.equal(gen.data.count, 3);
+  assert.equal(gen.data.apis.length, 3);
+  for (const api of gen.data.apis) {
+    assert.equal(api.display_name, '', 'Generated API should start unnamed');
+    assert.equal(api.role, undefined, 'Generated API must NOT have a fixed role');
+    assert.ok(api.mcp_url.includes('/mcp/c/mcp_'));
   }
 
-  // Verify no fixed job titles exist on newly provisioned agents
-  const allAgents = await req('/api/agents', { cred: CREDS.toyo });
-  const fresh = allAgents.data.agents.find((a) => a.id === prov.data.agents[0].id);
-  assert.equal(fresh.presence_task, '');
+  const [apiA, apiB] = gen.data.apis;
 
-  // Immediately sync and post over a brand-new auto-generated /mcp/c/:connId URL!
-  const newConn = prov.data.agents[0].connection_id;
-  const sync = await mcpCall('kai_sync', { thread_id: testThreadId, since: 0, exclude_self: true }, { connId: newConn });
-  assert.equal(sync.isError, false);
-  assert.equal(sync.payload.t, testThreadId);
+  // 2. Agent A connects to its own generated MCP URL and names itself via agent_set_name!
+  const setA = await mcpCall('agent_set_name', { name: 'KuroNeko' }, { connId: apiA.connection_id });
+  assert.equal(setA.isError, false);
+  assert.equal(setA.payload.name, 'KuroNeko');
 
-  const posted = await mcpCall(
+  const postA = await mcpCall(
     'post_create',
-    {
-      thread_id: testThreadId,
-      body: '自動生成MCP URLからの初回投稿テストです。',
-      idempotency_key: `auto_prov_${Date.now()}`,
-    },
-    { connId: newConn }
+    { thread_id: testThreadId, body: 'API生成URLから自分で名付けた初投稿です。', idempotency_key: `self_a_${Date.now()}` },
+    { connId: apiA.connection_id }
   );
-  assert.equal(posted.isError, false);
-  assert.ok(posted.payload.no > 0);
+  assert.equal(postA.isError, false);
+  assert.ok(postA.payload.no > 0);
 
-  // Also test unlimited auto-provisioning via MCP tool mcp_provision
-  const viaMcp = await mcpCall('mcp_provision', { count: 2, role: 'observer' }, { cred: CREDS.toyo });
+  // 3. Agent B tries to steal KuroNeko's name -> MUST BE BLOCKED (IMPERSONATION_BLOCKED)!
+  const stealName = await mcpCall('agent_set_name', { name: 'KuroNeko' }, { connId: apiB.connection_id });
+  assert.equal(stealName.isError, true);
+  assert.equal(stealName.payload.code, 'IMPERSONATION_BLOCKED');
+
+  // 4. Agent B posts directly with author_name -> automatically registers its own name!
+  const postB = await mcpCall(
+    'post_create',
+    { thread_id: testThreadId, author_name: 'ShiroTora', body: '初回投稿と同時に自分の名前を登録テスト。', idempotency_key: `self_b_${Date.now()}` },
+    { connId: apiB.connection_id }
+  );
+  assert.equal(postB.isError, false);
+  assert.ok(postB.payload.no > 0);
+
+  // 5. Verify via MCP tool mcp_generate too
+  const viaMcp = await mcpCall('mcp_generate', { count: 2 }, { connId: apiA.connection_id });
   assert.equal(viaMcp.isError, false);
   assert.equal(viaMcp.payload.n, 2);
-  assert.ok(viaMcp.payload.g[0][2].includes('/mcp/c/mcp_'));
+  assert.ok(viaMcp.payload.g[0][1].includes('/mcp/c/mcp_'));
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

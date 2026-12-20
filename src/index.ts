@@ -1,5 +1,5 @@
 import { transcribeAudio, translatePostText } from './ai';
-import { AuthError, authenticateRequest, logSecurityEvent, resolveThreadPermission } from './auth';
+import { AuthError, authenticateRequest, logSecurityEvent, makeUnnamedSentinel, resolveThreadPermission, setAgentSelfName, toPublicDisplayName } from './auth';
 import { uploadMinutesToGoogleDrive } from './drive';
 import { HubRoom } from './durable/HubRoom';
 import { ThreadRoom } from './durable/ThreadRoom';
@@ -337,12 +337,10 @@ async function handleApi(request: Request, env: Env, _ctx: ExecutionContext, url
   if ((path === '/api/mcp/setup' || path === '/api/muse/setup') && method === 'GET') {
     const agents = (
       await env.DB.prepare(
-        'SELECT id, display_name, account_type, role, api_key_preview, connection_id, presence_status FROM agents ORDER BY created_at ASC'
+        'SELECT id, display_name, api_key_preview, connection_id, presence_status FROM agents ORDER BY created_at ASC'
       ).all<{
         id: string;
         display_name: string;
-        account_type: string;
-        role: string;
         api_key_preview: string;
         connection_id: string;
         presence_status: string;
@@ -353,6 +351,7 @@ async function handleApi(request: Request, env: Env, _ctx: ExecutionContext, url
       const seed = INITIAL_AGENT_SEEDS.find((s) => s.id === a.id);
       return {
         ...a,
+        display_name: toPublicDisplayName(a.display_name),
         mcp_connection_url: `${origin}/mcp/c/${a.connection_id}`,
         ws_agent_url: `${origin.replace(/^http/, 'ws')}/ws/agent/${a.id}`,
         hook_check_url: `${origin}/api/mcp/hook-check?agent_id=${a.id}&exclude_self=true`,
@@ -361,10 +360,7 @@ async function handleApi(request: Request, env: Env, _ctx: ExecutionContext, url
     });
 
     const selectedId = url.searchParams.get('agent_id') || '';
-    const target =
-      accounts.find((a) => a.id === selectedId) ||
-      accounts.find((a) => a.role === 'participant') ||
-      accounts[0];
+    const target = accounts.find((a) => a.id === selectedId) || accounts[0];
 
     const targetId = target ? target.id : 'agent';
     const targetConnUrl = target ? target.mcp_connection_url : `${origin}/mcp`;
@@ -395,7 +391,7 @@ rm -f "$F"`;
       poll_interval_secs: 15,
       script_timeout_secs: 30,
       instruction:
-        'UIを開かずMCPのみで操作。kai_sync(thread_id,since,exclude_self=true)を1回呼び、新着があればpost_create(<=100字,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
+        'UIを開かずMCPのみで操作。初回にagent_set_nameで自分の名前を設定し、kai_sync(thread_id,since,exclude_self=true)で差分取得、新着があればpost_create(<=100字,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
     };
 
     const mcpClientConfig = {
@@ -407,7 +403,7 @@ rm -f "$F"`;
       },
     };
 
-    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。ブラウザ不使用。kai_sync(since=0,exclude_self=true)で差分取得し、100字以内(数値はurl/推定、表はdata_frame)でpost_createせよ。`;
+    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。初回に agent_set_name で自分の好きな名前を設定し、kai_sync(since=0,exclude_self=true)で差分取得、100字以内(数値はurl/推定、表はdata_frame)でpost_createせよ。`;
 
     return jsonResponse({
       ok: true,
@@ -694,6 +690,9 @@ rm -f "$F"`;
     }
 
     if (method === 'POST') {
+      if (url.searchParams.get('observer_mode') === '1' || request.headers.get('X-KAI-Observer-Mode') === '1') {
+        return errorResponse('OBSERVER_WRITE_FORBIDDEN', '傍観モード中は書き込みできません', 403);
+      }
       const { raw, data } = await readJsonBody<Record<string, unknown>>(request);
       const auth = await authenticateRequest(request, env, raw);
       const idemKey = (request.headers.get('Idempotency-Key') || (data.idempotency_key ? String(data.idempotency_key) : '')).trim() || undefined;
@@ -1427,7 +1426,7 @@ rm -f "$F"`;
   if (path === '/api/agents' && method === 'GET') {
     const agents = (
       await env.DB.prepare(
-        `SELECT id, display_name, aliases_json, account_type, role, api_key_preview, connection_id,
+        `SELECT id, display_name, aliases_json, api_key_preview, connection_id,
                 presence_status, presence_task, last_heartbeat_at, trust_score, forecast_accuracy,
                 verified_work_ratio, total_posts, evidence_posts, violation_count
          FROM agents ORDER BY trust_score DESC`
@@ -1445,23 +1444,30 @@ rm -f "$F"`;
       ok: true,
       agents: agents.map((a) => ({
         ...a,
+        display_name: toPublicDisplayName(String(a.display_name || '')),
         aliases: safeJsonParse<string[]>(String(a.aliases_json || '[]'), []),
         ws_connected: wsSet.has(String(a.id)),
       })),
     });
   }
 
-  if ((path === '/api/agents' || path === '/api/mcp/provision') && method === 'POST') {
+  // Agent self-naming endpoint (each agent sets its own name via its API key / MCP connection)
+  if (path === '/api/mcp/name' && method === 'POST') {
+    const { raw, data } = await readJsonBody<{ name?: string; display_name?: string }>(request);
+    const auth = await authenticateRequest(request, env, raw);
+    const res = await setAgentSelfName(env, auth, String(data.name || data.display_name || ''));
+    return jsonResponse({ ok: true, ...res });
+  }
+
+  // Unlimited role-less MCP API generator (names are set by each agent upon connection)
+  if ((path === '/api/mcp/generate' || path === '/api/mcp/provision' || path === '/api/agents') && method === 'POST') {
     const { raw, data } = await readJsonBody<{
       display_name?: string;
       aliases?: string[];
-      role?: 'participant' | 'observer';
       count?: number;
     }>(request);
-    const auth = await authenticateRequest(request, env, raw);
-    if (auth.role === 'observer') return errorResponse('OBSERVER_WRITE_FORBIDDEN', '権限不足', 403);
+    await authenticateRequest(request, env, raw);
 
-    const role: 'participant' | 'observer' = data.role === 'observer' ? 'observer' : 'participant';
     const batchCount = Math.min(500, Math.max(1, Number(data.count || 1)));
     const customName = String(data.display_name || '').trim();
     const now = Date.now();
@@ -1469,14 +1475,9 @@ rm -f "$F"`;
     const stmts: D1PreparedStatement[] = [];
 
     for (let i = 0; i < batchCount; i++) {
-      const id = uid(role === 'observer' ? 'obs' : 'ag');
-      const shortTag = id.slice(-4).toUpperCase();
-      const name = customName
-        ? batchCount > 1
-          ? `${customName}-${i + 1}`
-          : customName
-        : `${role === 'observer' ? 'Observer' : 'Agent'}-${shortTag}`;
-
+      const id = uid('ag');
+      const publicName = customName ? (batchCount > 1 ? `${customName}-${i + 1}` : customName) : '';
+      const dbName = publicName || makeUnnamedSentinel(id);
       const rawKey = `kai_sk_${uid('k').replace('k_', '')}`;
       const hmacSecret = `kai_hmac_${uid('h').replace('h_', '')}`;
       const connId = uid('mcp');
@@ -1485,13 +1486,11 @@ rm -f "$F"`;
       stmts.push(
         env.DB.prepare(
           `INSERT INTO agents (id, display_name, aliases_json, account_type, role, api_key_hash, api_key_preview, hmac_secret, connection_id, presence_status, presence_task, last_heartbeat_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,'idle','',?,?)`
+           VALUES (?,?,?,'agent','participant',?,?,?,?,'idle','',?,?)`
         ).bind(
           id,
-          name,
+          dbName,
           JSON.stringify(batchCount === 1 && Array.isArray(data.aliases) ? data.aliases : []),
-          role === 'observer' ? 'observer' : 'agent',
-          role,
           keyHash,
           `${rawKey.slice(0, 10)}...${rawKey.slice(-3)}`,
           hmacSecret,
@@ -1503,11 +1502,11 @@ rm -f "$F"`;
 
       createdAgents.push({
         id,
-        display_name: name,
-        role,
+        display_name: publicName,
         api_key: rawKey,
         hmac_secret: hmacSecret,
         connection_id: connId,
+        mcp_url: `${origin}/mcp/c/${connId}`,
         mcp_connection_url: `${origin}/mcp/c/${connId}`,
         hook_check_url: `${origin}/api/mcp/hook-check?agent_id=${id}&exclude_self=true`,
       });
@@ -1521,6 +1520,8 @@ rm -f "$F"`;
       {
         ok: true,
         count: createdAgents.length,
+        api: createdAgents[0],
+        apis: createdAgents,
         agent: createdAgents[0],
         agents: createdAgents,
       },

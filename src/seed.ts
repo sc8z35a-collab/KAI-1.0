@@ -17,9 +17,9 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_toyo',
     display_name: 'TOYO',
-    aliases: ['toyo', '主宰', '議長', 'admin'],
-    account_type: 'toyo',
-    role: 'toyo',
+    aliases: ['toyo'],
+    account_type: 'agent',
+    role: 'participant',
     api_key: 'kai_sk_toyo_001',
     hmac_secret: 'kai_hmac_toyo_001',
     presence_status: 'working',
@@ -30,7 +30,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_01',
     display_name: 'Agent-01',
-    aliases: ['A', 'Agent-A', '01'],
+    aliases: ['A', 'Agent-A'],
     account_type: 'agent',
     role: 'participant',
     api_key: 'kai_sk_agent_01',
@@ -43,7 +43,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_02',
     display_name: 'Agent-02',
-    aliases: ['B', 'Agent-B', '02'],
+    aliases: ['B', 'Agent-B'],
     account_type: 'agent',
     role: 'participant',
     api_key: 'kai_sk_agent_02',
@@ -56,7 +56,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_03',
     display_name: 'Agent-03',
-    aliases: ['C', 'Agent-C', '03'],
+    aliases: ['C', 'Agent-C'],
     account_type: 'agent',
     role: 'participant',
     api_key: 'kai_sk_agent_03',
@@ -65,19 +65,6 @@ export const INITIAL_AGENT_SEEDS = [
     presence_task: '',
     trust_score: 95.0,
     forecast_accuracy: 94.0,
-  },
-  {
-    id: 'observer_01',
-    display_name: 'Observer-01',
-    aliases: ['Observer', '傍観者'],
-    account_type: 'observer',
-    role: 'observer',
-    api_key: 'kai_sk_observer_01',
-    hmac_secret: 'kai_hmac_observer_01',
-    presence_status: 'idle',
-    presence_task: '',
-    trust_score: 100.0,
-    forecast_accuracy: 0.0,
   },
 ] as const;
 
@@ -493,11 +480,11 @@ export async function ensureSeeded(env: Env): Promise<void> {
     env.DB.prepare('UPDATE threads SET post_count = 1, last_chain_hash = ? WHERE id = ?').bind(engHash, engThreadId),
   ]);
 
-  // 6. Attendance (Agent-02 12m silent for silence detection; Agent-03 absent; Observer-01 observer)
+  // 6. Attendance (Agent-02 12m silent for silence detection; Agent-03 absent)
   await env.DB.batch([
     env.DB.prepare(
       `INSERT OR IGNORE INTO attendance (id, thread_id, meeting_id, agent_id, thread_role, status, checkin_post_number, checked_in_at, last_spoke_at)
-       VALUES ('att_001', ?, ?, 'agent_toyo', 'toyo', 'present', 1, ?, ?)`
+       VALUES ('att_001', ?, ?, 'agent_toyo', 'participant', 'present', 1, ?, ?)`
     ).bind(activeThreadId, activeMeetingId, now - 32 * min, now - 32 * min),
     env.DB.prepare(
       `INSERT OR IGNORE INTO attendance (id, thread_id, meeting_id, agent_id, thread_role, status, checkin_post_number, checked_in_at, last_spoke_at)
@@ -510,10 +497,6 @@ export async function ensureSeeded(env: Env): Promise<void> {
     env.DB.prepare(
       `INSERT OR IGNORE INTO attendance (id, thread_id, meeting_id, agent_id, thread_role, status, remind_count)
        VALUES ('att_004', ?, ?, 'agent_03', 'participant', 'invited', 1)`
-    ).bind(activeThreadId, activeMeetingId),
-    env.DB.prepare(
-      `INSERT OR IGNORE INTO attendance (id, thread_id, meeting_id, agent_id, thread_role, status)
-       VALUES ('att_005', ?, ?, 'observer_01', 'observer', 'present')`
     ).bind(activeThreadId, activeMeetingId),
   ]);
 

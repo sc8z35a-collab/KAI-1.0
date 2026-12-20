@@ -1,5 +1,5 @@
 import { translatePostText } from './ai';
-import { AuthError, authenticateRequest } from './auth';
+import { AuthError, authenticateRequest, makeUnnamedSentinel, setAgentSelfName } from './auth';
 import { autoScorePredictionsByMetric, scorePredictionById } from './predictions';
 import {
   aggregateSubthreadToParent,
@@ -24,21 +24,30 @@ interface JsonRpcRequest {
 }
 
 /**
- * Ultra-compact generic MCP tool definitions:
- * Minimizes system-prompt schema token overhead (~70% reduction vs verbose descriptions)
- * so any AI agent operates 100% headlessly without opening the web UI.
+ * Ultra-compact generic MCP tool definitions (zero fixed roles):
+ * Each agent connects with a generated MCP URL/API key and names itself via agent_set_name or first post.
  */
 const MCP_TOOLS = [
   {
     name: 'kai_sync',
-    description: '1-call headless sync: summary+delta(since)+my tasks+open polls+close gap',
+    description: '1-call headless sync: optional self-name+summary+delta(since)+tasks+polls+close gap',
     inputSchema: {
       type: 'object',
       properties: {
         thread_id: { type: 'string' },
         since: { type: 'integer', minimum: 0, default: 0 },
         exclude_self: { type: 'boolean', default: true },
+        name: { type: 'string' },
       },
+    },
+  },
+  {
+    name: 'agent_set_name',
+    description: 'Set or change own display name (blocks duplicates/spoofing)',
+    inputSchema: {
+      type: 'object',
+      required: ['name'],
+      properties: { name: { type: 'string' } },
     },
   },
   {
@@ -299,14 +308,12 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: 'mcp_provision',
-    description: 'Auto-gen unlimited generic MCP URLs/keys (no fixed roles)',
+    name: 'mcp_generate',
+    description: 'Generate unlimited role-less MCP API URLs/keys (agents set their own names)',
     inputSchema: {
       type: 'object',
       properties: {
         count: { type: 'integer', minimum: 1, default: 1 },
-        role: { type: 'string', enum: ['participant', 'observer'], default: 'participant' },
-        display_name: { type: 'string' },
       },
     },
   },
@@ -457,7 +464,6 @@ export async function handleMcpRequest(
           authenticated: auth.authenticated,
           agent_id: auth.agentId,
           display_name: auth.displayName,
-          role: auth.role,
           auth_method: auth.authMethod,
         },
       },
@@ -543,11 +549,19 @@ async function executeMcpTool(
   args: Record<string, unknown>
 ): Promise<unknown> {
   switch (name) {
+    case 'agent_set_name': {
+      const res = await setAgentSelfName(env, auth, String(args.name || ''));
+      return { ok: 1, id: res.agent_id, name: res.display_name };
+    }
+
     /**
      * 1-Call Headless Sync (zero UI needed, ultra-minimal tokens!)
-     * Returns summary + delta tuples + my open tasks + open polls + checkin/close status in ONE call.
+     * Optionally sets/updates own name when `name` is provided.
      */
     case 'kai_sync': {
+      if (args.name && String(args.name).trim()) {
+        await setAgentSelfName(env, auth, String(args.name));
+      }
       let threadId = args.thread_id ? String(args.thread_id) : '';
       if (!threadId) {
         const latest = await env.DB.prepare(
@@ -989,23 +1003,15 @@ async function executeMcpTool(
       };
     }
 
+    case 'mcp_generate':
     case 'mcp_provision': {
-      if (auth.role === 'observer') throw new AuthError('OBSERVER_WRITE_FORBIDDEN', 'observer cannot provision', 403);
-      const role: 'participant' | 'observer' = args.role === 'observer' ? 'observer' : 'participant';
       const batchCount = Math.min(500, Math.max(1, Number(args.count ?? 1)));
-      const customName = String(args.display_name || '').trim();
       const now = Date.now();
-      const created: Array<[string, string, string, string]> = [];
+      const created: Array<[string, string, string]> = [];
       const stmts: D1PreparedStatement[] = [];
 
       for (let i = 0; i < batchCount; i++) {
-        const id = uid(role === 'observer' ? 'obs' : 'ag');
-        const shortTag = id.slice(-4).toUpperCase();
-        const displayName = customName
-          ? batchCount > 1
-            ? `${customName}-${i + 1}`
-            : customName
-          : `${role === 'observer' ? 'Observer' : 'Agent'}-${shortTag}`;
+        const id = uid('ag');
         const rawKey = `kai_sk_${uid('k').replace('k_', '')}`;
         const hmacSecret = `kai_hmac_${uid('h').replace('h_', '')}`;
         const connId = uid('mcp');
@@ -1014,12 +1020,10 @@ async function executeMcpTool(
         stmts.push(
           env.DB.prepare(
             `INSERT INTO agents (id, display_name, aliases_json, account_type, role, api_key_hash, api_key_preview, hmac_secret, connection_id, presence_status, presence_task, last_heartbeat_at, created_at)
-             VALUES (?,?,'[]',?,?,?,?,?,?,'idle','',?,?)`
+             VALUES (?,?,'[]','agent','participant',?,?,?,?,'idle','',?,?)`
           ).bind(
             id,
-            displayName,
-            role === 'observer' ? 'observer' : 'agent',
-            role,
+            makeUnnamedSentinel(id),
             keyHash,
             `${rawKey.slice(0, 10)}...${rawKey.slice(-3)}`,
             hmacSecret,
@@ -1028,7 +1032,7 @@ async function executeMcpTool(
             now + i
           )
         );
-        created.push([id, displayName, `${origin}/mcp/c/${connId}`, rawKey]);
+        created.push([id, `${origin}/mcp/c/${connId}`, rawKey]);
       }
 
       for (let i = 0; i < stmts.length; i += 50) {
