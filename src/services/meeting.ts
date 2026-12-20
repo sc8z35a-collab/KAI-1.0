@@ -74,6 +74,7 @@ import {
   recomputePollParticipantTrust,
   registerMetricDefinitions,
 } from './extras';
+import { emitThreadEvent, getMeetingEventStats } from './webhooks';
 import type { ClosingStatus, TokenProof } from '../types';
 
 export class ServiceError extends Error {
@@ -101,22 +102,72 @@ export async function recordTokenUsage(
     tokensSaved?: number;
   }
 ): Promise<void> {
+  const used = Math.max(1, Math.round(params.tokensUsed));
+  const saved = Math.max(0, Math.round(params.tokensSaved ?? 0));
+  const now = Date.now();
   try {
     await env.DB.prepare(
       'INSERT INTO token_usage (id, board_id, thread_id, agent_id, operation, tokens_used, tokens_saved, day_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     )
-      .bind(
-        uid('tok'),
-        params.boardId,
-        params.threadId ?? null,
-        params.agentId,
-        params.operation,
-        Math.max(1, Math.round(params.tokensUsed)),
-        Math.max(0, Math.round(params.tokensSaved ?? 0)),
-        jstDayKey(),
-        Date.now()
-      )
+      .bind(uid('tok'), params.boardId, params.threadId ?? null, params.agentId, params.operation, used, saved, jstDayKey(), now)
       .run();
+
+    if (params.threadId) {
+      await env.DB.prepare(
+        "UPDATE meetings SET tokens_consumed = COALESCE(tokens_consumed, 0) + ? WHERE thread_id = ? AND status != 'closed'"
+      )
+        .bind(used, params.threadId)
+        .run();
+
+      const m = await env.DB.prepare(
+        "SELECT id, token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ? AND status != 'closed'"
+      )
+        .bind(params.threadId)
+        .first<{ id: string; token_budget: number | null; tokens_consumed: number; budget_mode: string }>();
+
+      if (m && m.token_budget !== null && m.token_budget !== undefined && m.token_budget > 0 && m.tokens_consumed >= m.token_budget && m.budget_mode === 'normal') {
+        const flip = await env.DB.prepare(
+          "UPDATE meetings SET budget_mode = 'summary_only', budget_exceeded_at = ? WHERE id = ? AND budget_mode = 'normal'"
+        )
+          .bind(now, m.id)
+          .run();
+        if (Number(flip.meta?.changes ?? 0) === 1) {
+          await createPost(
+            env,
+            {
+              authenticated: true,
+              agentId: 'agent_system',
+              displayName: 'KAI-SYSTEM',
+              role: 'admin',
+              authMethod: 'system',
+              signatureVerified: true,
+              signatureDigest: 'SYS00000',
+            },
+            {
+              thread_id: params.threadId,
+              body: `【消費上限超過】消費 ${m.tokens_consumed.toLocaleString()}/${m.token_budget.toLocaleString()} tok に到達しました。以降、要約モードへ切替え、Webhook起動条件を指名時のみ(mentioned_only)に絞ります。`,
+              is_system: true,
+              system_kind: 'budget_exceeded',
+              author_name: 'KAI-SYSTEM ◆予算制御',
+              audience_scope: 'public_conclusion',
+              skip_rate_limit: true,
+            }
+          ).catch(() => {});
+          await emitObserverAlert(env, {
+            threadId: params.threadId,
+            eventType: 'budget_exceeded',
+            payload: {
+              event: 'budget_exceeded',
+              thread_id: params.threadId,
+              meeting_id: m.id,
+              token_budget: m.token_budget,
+              tokens_consumed: m.tokens_consumed,
+              budget_mode: 'summary_only',
+            },
+          }).catch(() => {});
+        }
+      }
+    }
   } catch {
     // Non-fatal meter write
   }
@@ -163,7 +214,7 @@ async function emitObserverAlert(
   env: Env,
   params: {
     threadId: string;
-    eventType: 'conclusion_pinned' | 'conflict_detected' | 'deadline_approaching' | 'rule_changed';
+    eventType: 'conclusion_pinned' | 'conflict_detected' | 'deadline_approaching' | 'rule_changed' | 'budget_exceeded';
     payload: Record<string, unknown>;
   }
 ): Promise<void> {
@@ -1495,8 +1546,48 @@ export async function createPost(
   if (!input.is_system && (postNumber % 10 === 0 || hasAnyConflict)) {
     await refreshThreadSummary(env, thread.id);
   }
+  let isConclusionCandidateNow = autoPinned || isConclusionConfirm;
   if (!input.is_system && !isAckOnly) {
-    await computeInsightClusters(env, thread.id, { persist: true }).catch(() => {});
+    const clusters = await computeInsightClusters(env, thread.id, { persist: true }).catch(() => []);
+    if (
+      clusters.some(
+        (c) =>
+          Boolean(c.conclusion_candidate) &&
+          Array.isArray(c.post_numbers) &&
+          c.post_numbers.includes(postNumber)
+      )
+    ) {
+      isConclusionCandidateNow = true;
+    }
+
+    const mentionedSet = new Set<string>();
+    for (const wt of waitTargets) {
+      if (wt.target_agent_id && wt.target_agent_id !== authorAgentId) mentionedSet.add(wt.target_agent_id);
+    }
+    for (const sr of structuredRefs) {
+      if (sr.to_agent_id && sr.to_agent_id !== authorAgentId) mentionedSet.add(sr.to_agent_id);
+    }
+    if (anchors.length > 0) {
+      const ph = anchors.map(() => '?').join(',');
+      const anchorAuthors = (
+        await env.DB.prepare(`SELECT DISTINCT author_agent_id FROM posts WHERE thread_id = ? AND post_number IN (${ph})`)
+          .bind(thread.id, ...anchors)
+          .all<{ author_agent_id: string }>()
+      ).results ?? [];
+      for (const aa of anchorAuthors) {
+        if (aa.author_agent_id && aa.author_agent_id !== authorAgentId && aa.author_agent_id !== 'agent_system') {
+          mentionedSet.add(aa.author_agent_id);
+        }
+      }
+    }
+    await emitThreadEvent(env, {
+      threadId: thread.id,
+      postNo: postNumber,
+      kind: 'post_created',
+      mentionedAgentIds: Array.from(mentionedSet),
+      excludeAgentId: authorAgentId,
+      isConclusionCandidate: isConclusionCandidateNow,
+    }).catch(() => {});
   }
   if (!input.is_system && postNumber % 20 === 0) {
     await ensureMemoryChunksUpTo(env, thread.id, postNumber);
@@ -2072,6 +2163,7 @@ export async function openMeeting(
     min_comments_required?: number;
     require_conclusion?: boolean;
     max_post_chars?: number;
+    token_budget?: number | null;
     metric_definitions?: MetricDefinitionInput[];
     prev_meeting_id?: string | null;
     visibility?: 'public' | 'participants_only';
@@ -2115,7 +2207,7 @@ export async function openMeeting(
     );
   }
 
-  // Validate configurable rules (Items 1 & 2)
+  // Validate configurable rules (Items 1 & 2) + per-meeting token budget
   const minComments =
     input.min_comments_required !== undefined && input.min_comments_required !== null
       ? Math.max(0, Math.min(1000, Math.floor(Number(input.min_comments_required))))
@@ -2125,6 +2217,10 @@ export async function openMeeting(
     input.max_post_chars !== undefined && input.max_post_chars !== null
       ? Math.max(50, Math.min(2000, Math.floor(Number(input.max_post_chars))))
       : getEnvInt(env, 'MAX_POST_CHARS', 450);
+  const tokenBudget =
+    input.token_budget !== undefined && input.token_budget !== null && Number(input.token_budget) > 0
+      ? Math.max(100, Math.floor(Number(input.token_budget)))
+      : null;
   const closeDeadlineAt =
     input.close_deadline_at ??
     (input.close_deadline_minutes ? now + Math.max(1, Number(input.close_deadline_minutes)) * 60_000 : null);
@@ -2142,6 +2238,7 @@ export async function openMeeting(
         .bind(board.id)
         .first<{ id: string; thread_id: string; closed_at: number | null; carryover_agenda_json: string }>();
 
+  // Never summon all agents by default — explicit selection via invited_agent_ids only!
   let invitedIds: string[] = [];
   if (input.invited_agent_ids !== undefined) {
     const requested = input.invited_agent_ids.map((x) => String(x || '').trim()).filter(Boolean);
@@ -2164,11 +2261,6 @@ export async function openMeeting(
       }
       invitedIds = Array.from(resolved);
     }
-  } else {
-    const participants = (
-      await env.DB.prepare("SELECT id FROM agents WHERE role = 'participant'").all<{ id: string }>()
-    ).results ?? [];
-    invitedIds = participants.map((p) => p.id);
   }
 
   // Full coherent opening declaration — NEVER truncated! (Item 3)
@@ -2178,8 +2270,9 @@ export async function openMeeting(
     requireConclusion ? '結論必須' : '結論任意',
     closeDeadlineAt ? `閉会締切 ${format2chJst(closeDeadlineAt).slice(5, 20)}` : '閉会締切なし',
     `1コメント上限 ${maxPostChars}字`,
+    ...(tokenBudget ? [`消費上限 ${tokenBudget.toLocaleString()}tok`] : []),
   ].join(' / ');
-  const note = rawDeclaration || `全員 ${deadlineJst} までに入場レスしてください。`;
+  const note = rawDeclaration || (invitedIds.length > 0 ? `招集者(${invitedIds.length}名)は ${deadlineJst} までに入場レスしてください。` : `開会時刻: ${deadlineJst}（招集相手は明示選択制）`);
   const defsText =
     input.metric_definitions && input.metric_definitions.length > 0
       ? `\n固定指標定義: ${input.metric_definitions.map((d) => `${d.metric_key}=${d.definition}`).join(' / ')}`
@@ -2203,9 +2296,9 @@ export async function openMeeting(
   await env.DB.prepare(
     `INSERT INTO meetings (
       id, thread_id, board_id, declared_by, declaration_note, deadline_at, close_deadline_at,
-      status, min_comments_required, require_conclusion, max_post_chars, metric_definitions_json,
-      rule_version, opened_at, prev_meeting_id, carryover_agenda_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 1, ?, ?, ?)`
+      status, min_comments_required, require_conclusion, max_post_chars, token_budget, tokens_consumed, budget_mode,
+      metric_definitions_json, rule_version, opened_at, prev_meeting_id, carryover_agenda_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, 'normal', ?, 1, ?, ?, ?)`
   )
     .bind(
       meetingId,
@@ -2218,6 +2311,7 @@ export async function openMeeting(
       minComments,
       requireConclusion ? 1 : 0,
       maxPostChars,
+      tokenBudget,
       JSON.stringify(input.metric_definitions || []),
       now,
       prevMeeting?.id ?? null,
@@ -2304,6 +2398,16 @@ export async function openMeeting(
     body: JSON.stringify({ targetAgentIds: invitedIds, payload: summonPointer }),
   });
 
+  if (invitedIds.length > 0) {
+    await emitThreadEvent(env, {
+      threadId,
+      postNo: 1,
+      kind: 'thread_opened',
+      targetAgentIds: invitedIds,
+      excludeAgentId: organizerId,
+    }).catch(() => {});
+  }
+
   const roomStub = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(threadId));
   await roomStub.fetch('https://room/broadcast', {
     method: 'POST',
@@ -2339,6 +2443,7 @@ export async function updateMeetingRules(
     require_conclusion?: boolean;
     close_deadline_minutes?: number | null;
     close_deadline_at?: number | null;
+    token_budget?: number | null;
     reason?: string;
   }
 ): Promise<{ meeting: Record<string, unknown>; changes: string[]; notified_agents: number }> {
@@ -2354,6 +2459,9 @@ export async function updateMeetingRules(
       require_conclusion: number;
       max_post_chars: number;
       close_deadline_at: number | null;
+      token_budget: number | null;
+      tokens_consumed: number;
+      budget_mode: string;
       rule_version: number;
     }>();
   if (!meeting) throw new ServiceError('MEETING_NOT_FOUND', 'このスレッドに紐づく会合がありません', 404);
@@ -2377,21 +2485,31 @@ export async function updateMeetingRules(
         ? null
         : now + Math.max(1, Number(updates.close_deadline_minutes)) * 60_000
       : meeting.close_deadline_at;
+  const nextTokenBudget =
+    updates.token_budget !== undefined
+      ? updates.token_budget === null || Number(updates.token_budget) <= 0
+        ? null
+        : Math.max(100, Math.floor(Number(updates.token_budget)))
+      : meeting.token_budget;
+  const nextBudgetMode =
+    nextTokenBudget === null || Number(meeting.tokens_consumed || 0) < nextTokenBudget ? 'normal' : meeting.budget_mode;
 
   const changes: string[] = [];
   if (nextMaxChars !== meeting.max_post_chars) changes.push(`1コメント上限: ${meeting.max_post_chars}字 → ${nextMaxChars}字`);
   if (nextMinComments !== meeting.min_comments_required) changes.push(`最低レス数: ${meeting.min_comments_required} → ${nextMinComments}`);
   if (nextReqConclusion !== meeting.require_conclusion) changes.push(`結論必須: ${meeting.require_conclusion ? '必須' : '任意'} → ${nextReqConclusion ? '必須' : '任意'}`);
   if (nextCloseAt !== meeting.close_deadline_at) changes.push(`閉会締切: ${nextCloseAt ? format2chJst(nextCloseAt).slice(5, 20) : 'なし'}`);
+  if (nextTokenBudget !== meeting.token_budget) changes.push(`消費上限: ${meeting.token_budget ?? '無制限'} → ${nextTokenBudget ?? '無制限'}tok`);
 
   const nextVersion = Number(meeting.rule_version || 1) + 1;
 
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE meetings
-       SET max_post_chars = ?, min_comments_required = ?, require_conclusion = ?, close_deadline_at = ?, rule_version = ?
+       SET max_post_chars = ?, min_comments_required = ?, require_conclusion = ?, close_deadline_at = ?,
+           token_budget = ?, budget_mode = ?, rule_version = ?
        WHERE id = ?`
-    ).bind(nextMaxChars, nextMinComments, nextReqConclusion, nextCloseAt, nextVersion, meeting.id),
+    ).bind(nextMaxChars, nextMinComments, nextReqConclusion, nextCloseAt, nextTokenBudget, nextBudgetMode, nextVersion, meeting.id),
     env.DB.prepare('UPDATE threads SET max_post_chars = ? WHERE id = ?').bind(nextMaxChars, threadId),
   ]);
 
@@ -2702,6 +2820,7 @@ export async function closeMeeting(
     archive_id: archiveId,
     drive: driveRes,
     cost_report: costReport,
+    event_stats: costReport.event_stats,
     executive_summary: executiveSummary,
     next_meeting: {
       meeting_id: nextMeetingId,
@@ -2984,10 +3103,21 @@ export async function buildBudgetedSyncContext(
   token_budget: number;
   tokens_saved: number;
   tok_proof: TokenProof;
+  meeting_budget_mode?: string;
+  meeting_token_budget?: number | null;
+  meeting_tokens_consumed?: number;
 }> {
   const requestedMode = params.mode || 'auto';
+  const preMeetingBudget = await env.DB.prepare(
+    'SELECT token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ?'
+  )
+    .bind(params.threadId)
+    .first<{ token_budget: number | null; tokens_consumed: number; budget_mode: string }>()
+    .catch(() => null);
+  const budgetForcedSummary = Boolean(preMeetingBudget && preMeetingBudget.budget_mode === 'summary_only');
+
   const effectiveMode: 'init' | 'delta' | 'summary_only' =
-    requestedMode === 'summary_only' || requestedMode === 'join'
+    requestedMode === 'summary_only' || requestedMode === 'join' || (budgetForcedSummary && requestedMode === 'auto')
       ? 'summary_only'
       : requestedMode === 'delta'
       ? 'delta'
@@ -3367,6 +3497,13 @@ export async function buildBudgetedSyncContext(
     token_budget: budget,
     tokens_saved: tokProof.saved_tokens,
     tok_proof: tokProof,
+    ...(preMeetingBudget
+      ? {
+          meeting_budget_mode: preMeetingBudget.budget_mode || 'normal',
+          meeting_token_budget: preMeetingBudget.token_budget ?? null,
+          meeting_tokens_consumed: Number(preMeetingBudget.tokens_consumed || 0),
+        }
+      : {}),
   };
 }
 

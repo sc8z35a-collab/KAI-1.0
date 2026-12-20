@@ -311,6 +311,30 @@ export interface MeetingCostReport {
     contribution_pct: number;
     activity_label: string;
   }>;
+  token_budget?: number | null;
+  tokens_consumed?: number;
+  budget_mode?: string;
+  event_stats?: {
+    total_events: number;
+    delivered: number;
+    acked: number;
+    replied: number;
+    skipped: number;
+    failed: number;
+    pending_or_retry: number;
+    coalesced_merges: number;
+    total_event_tokens: number;
+    per_agent: Array<{
+      agent_id: string;
+      formatted_name: string;
+      events: number;
+      acked: number;
+      replied: number;
+      skipped: number;
+      failed: number;
+      tokens_used: number;
+    }>;
+  };
 }
 
 /** Generate comprehensive Markdown Minutes, Executable Action Plan & Cost Report (Items 17, 18, 19, 24, 34) */
@@ -380,10 +404,14 @@ export async function generateMeetingMinutes(
     .join('\n');
 
   const cost = params.costReport;
+  const budgetLine =
+    cost && cost.token_budget && cost.token_budget > 0
+      ? `\n- **会合予算上限**: ${cost.token_budget.toLocaleString()} tok（実測消費: ${Number(cost.tokens_consumed ?? cost.total_tokens_used).toLocaleString()} tok / モード: \`${cost.budget_mode || 'normal'}\`）`
+      : '';
   const costSection = cost
     ? `## 6. 会合コスト・所要時間レポート
 - **所要時間**: ${cost.elapsed_minutes} 分
-- **総消費トークン**: ${cost.total_tokens_used.toLocaleString()} tok（基準全文: ${cost.baseline_tokens.toLocaleString()} tok / 削減: ${cost.total_tokens_saved.toLocaleString()} tok / 削減率 ${cost.savings_pct}%）
+- **総消費トークン**: ${cost.total_tokens_used.toLocaleString()} tok（基準全文: ${cost.baseline_tokens.toLocaleString()} tok / 削減: ${cost.total_tokens_saved.toLocaleString()} tok / 削減率 ${cost.savings_pct}%）${budgetLine}
 - **計算式**: \`${cost.reduction_formula}\` / **推定方式**: \`${cost.estimator_method}\`
 - **1レス平均**: ${cost.avg_tokens_per_post} tok / **効率評価**: ${cost.cost_grade}
 
@@ -407,6 +435,16 @@ ${cost.contributions
       `| ${c.formatted_name} | ${c.activity_label} | ${c.posts_count} (${c.chars_count}字) | ${c.substantive_posts} | ${c.ack_only_posts} | ${c.evidence_posts}/${c.data_frame_posts} | ${c.insight_cluster_hits} | ${c.conclusions_count} | ${c.contribution_pct}% |`
   )
   .join('\n')}`
+    : '';
+
+  const es = cost?.event_stats;
+  const eventSection = es && es.total_events > 0
+    ? `\n## 8. イベント起動・処理集計
+- **総イベント**: ${es.total_events}件（配信済 ${es.delivered} / ack済 ${es.acked} / 返信 ${es.replied} / 見送 ${es.skipped} / 失敗 ${es.failed} / 束ね統合 ${es.coalesced_merges}件 / 報告tok ${es.total_event_tokens.toLocaleString()}）
+
+| エージェント | イベント | ack済 | 返信 | 見送 | 失敗 | 消費tok |
+| --- | --- | --- | --- | --- | --- | --- |
+${es.per_agent.map((a) => `| ${a.formatted_name} | ${a.events} | ${a.acked} | ${a.replied} | ${a.skipped} | ${a.failed} | ${a.tokens_used.toLocaleString()} |`).join('\n')}`
     : '';
 
   const markdown = `# KAI-1.0 会合議事録 & 実行案: ${params.threadTitle}
@@ -439,6 +477,7 @@ ${actionLines || '- 次回会合までにアクション項目を確認'}
 
 ${costSection}
 ${contribSection}
+${eventSection}
 
 ---
 *Generated automatically by KAI-1.0 on Cloudflare Workers Free Tier.*

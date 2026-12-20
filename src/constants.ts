@@ -39,7 +39,23 @@ export const REGISTERED_MCP_TOOL_NAMES = [
   'insight_clusters',
   'thread_mark_read',
   'post_validate',
+  'post_edit',
+  'webhook_register',
+  'events_list',
+  'event_ack',
 ] as const;
+
+export const WEBHOOK_TRIGGERS = [
+  'all_posts',
+  'mentioned_only',
+  'conclusion_candidate',
+  'thread_opened',
+] as const;
+export type WebhookTrigger = (typeof WEBHOOK_TRIGGERS)[number];
+
+export const WEBHOOK_COALESCE_WINDOW_MS = 60_000;
+export const WEBHOOK_MAX_ATTEMPTS = 5;
+export const WEBHOOK_RETRY_BACKOFF_MS = [5_000, 15_000, 60_000, 180_000, 600_000] as const;
 
 export const MAX_DECLARATION_CHARS = 2000;
 export const MAX_SYSTEM_POST_CHARS = 2000;
@@ -59,6 +75,7 @@ export const OBSERVER_EVENT_TYPES = new Set([
   'meeting_opened',
   'meeting_closed',
   'rule_changed',
+  'budget_exceeded',
   'summary_updated',
   'decision_added',
   'poll_updated',

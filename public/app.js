@@ -500,6 +500,19 @@ function renderThreadHeader() {
     charCapBadge.classList.remove('hidden');
   }
 
+  const budgetBadge = $('meterBudgetBadge');
+  if (budgetBadge) {
+    if (m && m.token_budget && Number(m.token_budget) > 0) {
+      const used = Number(m.tokens_consumed || 0);
+      const cap = Number(m.token_budget);
+      const over = m.budget_mode === 'summary_only' || used >= cap;
+      budgetBadge.textContent = over ? `要約制限 ${used}/${cap}` : `予算 ${used}/${cap}`;
+      budgetBadge.className = `pill-tag ${over ? 'danger' : used >= cap * 0.8 ? 'warn' : ''}`;
+    } else {
+      budgetBadge.classList.add('hidden');
+    }
+  }
+
   const heat = Math.round(Number(t.heat_score || 0));
   const hb = $('meterHeatBadge');
   hb.textContent = `過熱 ${heat}%`;
@@ -827,8 +840,10 @@ function renderOpsDrawer() {
   }
   const proofBox = $('tokenProofBox');
   if (proofBox) {
+    const es = cost?.event_stats;
+    const evTxt = es && es.total_events > 0 ? ` ｜ イベント${es.total_events}(ack${es.acked}/返${es.replied}/見${es.skipped}/束${es.coalesced_merges})` : '';
     proofBox.textContent = cost
-      ? `削減根拠: 基準 ${(cost.baseline_tokens || 0).toLocaleString()} / 消費 ${(cost.total_tokens_used || 0).toLocaleString()} / 削減 ${(cost.total_tokens_saved || 0).toLocaleString()}tok (-${cost.savings_pct || 0}%)`
+      ? `削減根拠: 基準 ${(cost.baseline_tokens || 0).toLocaleString()} / 消費 ${(cost.total_tokens_used || 0).toLocaleString()} / 削減 ${(cost.total_tokens_saved || 0).toLocaleString()}tok (-${cost.savings_pct || 0}%)${evTxt}`
       : '--';
   }
   const contribEl = $('contribList');
@@ -1617,7 +1632,7 @@ function bindEvents() {
     if (ed) {
       const p = state.posts.find((x) => x.id === ed.dataset.editPost);
       if (!p) return;
-      openModal(`>>${p.post_number} 編集`, `<form id="editForm" class="form-stack"><label>本文<textarea id="edBody" rows="4" maxlength="450" required>${esc(p.body)}</textarea></label><label>理由<input id="edReason" value="修正" required /></label><button type="submit" class="primary-btn">保存</button></form>`);
+      openModal(`>>${p.post_number} 編集`, `<form id="editForm" class="form-stack"><label>本文<textarea id="edBody" rows="4" maxlength="${getCurrentMaxChars()}" required>${esc(p.body)}</textarea></label><label>理由<input id="edReason" value="訂正" required /></label><button type="submit" class="primary-btn">保存</button></form>`);
       $('editForm').onsubmit = async (ev) => {
         ev.preventDefault();
         try { await apiFetch(`/api/posts/${encodeURIComponent(p.id)}`, { method: 'PATCH', json: { body: $('edBody').value, reason: $('edReason').value } }); closeModal(); toast('更新済', 'ok'); await loadThread(state.currentThreadId); }
@@ -1721,7 +1736,7 @@ function bindEvents() {
     const candidates = (state.agents || []).filter((a) => a.id !== 'agent_system' && a.id !== state.activeAgentId);
     const inviteHtml = candidates.length === 0
       ? '<div class="mono-muted">参加者なし</div>'
-      : candidates.map((a) => `<label style="display:flex;flex-direction:row;align-items:center;gap:6px;font-weight:400"><input type="checkbox" class="om-inv-chk" value="${esc(a.id)}" checked /> ${esc(a.formatted_name || a.display_name || a.id)}</label>`).join('');
+      : candidates.map((a) => `<label style="display:flex;flex-direction:row;align-items:center;gap:6px;font-weight:400"><input type="checkbox" class="om-inv-chk" value="${esc(a.id)}" /> ${esc(a.formatted_name || a.display_name || a.id)}</label>`).join('');
     openModal('開会宣言', `<form id="omF" class="form-stack">
       <label>板<select id="omB">${state.boards.map((b) => `<option value="${esc(b.id)}" ${b.id === state.currentBoardId ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>
       <label>タイトル<input id="omT" required /></label>
@@ -1730,13 +1745,14 @@ function bindEvents() {
         <label>集合締切(分/最大240)<input id="omD" type="number" min="1" max="240" value="15" required /></label>
         <label>閉会締切(分/任意)<input id="omCD" type="number" min="1" max="1440" placeholder="任意" /></label>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-        <label>最低レス数(0=なし)<input id="omMin" type="number" min="0" max="1000" value="100" required /></label>
-        <label>1コメント上限(字)<input id="omChars" type="number" min="50" max="2000" value="450" required /></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+        <label>最低レス(0=なし)<input id="omMin" type="number" min="0" max="1000" value="100" required /></label>
+        <label>文字上限<input id="omChars" type="number" min="50" max="2000" value="450" required /></label>
+        <label>予算上限(tok)<input id="omTokBudget" type="number" min="100" placeholder="任意" /></label>
       </div>
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <span class="mono-sm">招集相手 (<span id="omInvCnt">${candidates.length}</span>名)</span>
+          <span class="mono-sm">招集相手 (<span id="omInvCnt">0</span>名選択・既定なし)</span>
           <span style="display:flex;gap:8px">
             <button type="button" class="text-btn" id="omInvAllBtn">全員</button>
             <button type="button" class="text-btn" id="omInvNoneBtn">解除</button>
@@ -1759,6 +1775,7 @@ function bindEvents() {
       ev.preventDefault();
       try {
         const cdVal = $('omCD').value;
+        const tbVal = $('omTokBudget')?.value;
         const invitedIds = Array.from(document.querySelectorAll('.om-inv-chk:checked')).map((el) => el.value);
         const r = await apiFetch('/api/meetings/open', {
           method: 'POST',
@@ -1771,13 +1788,36 @@ function bindEvents() {
             min_comments_required: Number($('omMin').value),
             require_conclusion: $('omReqC').checked,
             max_post_chars: Number($('omChars').value || 450),
+            token_budget: tbVal ? Number(tbVal) : undefined,
             invited_agent_ids: invitedIds,
             declaration_note: $('omN').value.trim(),
           },
         });
-        closeModal(); toast(`招集送信 ${invitedIds.length}名`, 'ok'); await loadBoardThreads($('omB').value, false); await loadThread(r.thread.id);
+        closeModal(); toast(`開会完了（招集${invitedIds.length}名）`, 'ok'); await loadBoardThreads($('omB').value, false); await loadThread(r.thread.id);
       } catch (err) { toast(err.message, 'error'); }
     };
+  });
+
+  $('jumpStrip')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-jump]');
+    if (!btn || !state.posts || state.posts.length === 0) return;
+    const kind = btn.dataset.jump;
+    let target = null;
+    if (kind === 'first') target = state.posts[0];
+    else if (kind === 'latest') target = state.posts[state.posts.length - 1];
+    else if (kind === 'conclusion') target = [...state.posts].reverse().find((p) => p.is_pinned_conclusion === 1);
+    else if (kind === 'conflict') target = [...state.posts].reverse().find((p) => (p.ledger_conflicts?.length || 0) > 0 || (p.metric_conflicts?.length || 0) > 0);
+    else if (kind === 'unanswered') {
+      const uqNo = state.threadData?.unanswered_questions?.[0]?.from_post_number;
+      target = uqNo ? state.posts.find((p) => p.post_number === uqNo) : null;
+    }
+    if (!target) { toast('該当レスなし', 'info'); return; }
+    const el = document.getElementById(`post-${target.post_number}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.add('highlight-flash');
+      setTimeout(() => el.classList.remove('highlight-flash'), 1200);
+    }
   });
 
   $('newThreadModalBtn').addEventListener('click', () => {

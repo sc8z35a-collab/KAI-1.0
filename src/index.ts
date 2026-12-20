@@ -58,6 +58,14 @@ import {
   validatePostDraft,
   verifyThreadHashChain,
 } from './services/meeting';
+import {
+  ackAgentEvent,
+  deleteAgentWebhook,
+  flushDueWebhookEvents,
+  getAgentWebhook,
+  listAgentEvents,
+  registerAgentWebhook,
+} from './services/webhooks';
 import type {
   AuthContext,
   CompactDataFrame,
@@ -223,6 +231,7 @@ async function runScheduledSweeps(env: Env): Promise<{
   silence_sweeps: number;
   predictions_scored: number;
   backups_created: number;
+  webhooks_flushed: number;
 }> {
   await ensureSeeded(env);
   const now = Date.now();
@@ -373,11 +382,15 @@ async function runScheduledSweeps(env: Env): Promise<{
     }
   }
 
+  // 5. Flush due coalesced / retry_wait Webhook deliveries (60s window & exponential backoff up to 5x)
+  const whRes = await flushDueWebhookEvents(env).catch(() => ({ checked: 0, delivered: 0, retry_wait: 0, failed_exhausted: 0 }));
+
   return {
     overdue_nudged: overdueNudged,
     silence_sweeps: openMeetings.length,
     predictions_scored: predRes.scored.length,
     backups_created: backupsCreated,
+    webhooks_flushed: whRes.delivered,
   };
 }
 
@@ -1438,6 +1451,7 @@ rm -f "$F"`;
       min_comments_required: data.min_comments_required !== undefined && data.min_comments_required !== '' ? Number(data.min_comments_required) : undefined,
       require_conclusion: data.require_conclusion !== undefined ? Boolean(data.require_conclusion) : undefined,
       max_post_chars: data.max_post_chars !== undefined && data.max_post_chars !== '' ? Number(data.max_post_chars) : undefined,
+      token_budget: data.token_budget !== undefined && data.token_budget !== '' && data.token_budget !== null ? Number(data.token_budget) : undefined,
       metric_definitions: Array.isArray(data.metric_definitions) ? (data.metric_definitions as MetricDefinitionInput[]) : undefined,
     });
     return jsonResponse({ ok: true, ...res }, 201);
@@ -1450,6 +1464,7 @@ rm -f "$F"`;
       min_comments_required?: number;
       require_conclusion?: boolean;
       close_deadline_minutes?: number | null;
+      token_budget?: number | null;
       reason?: string;
     }>(request);
     const auth = await authenticateRequest(request, env, raw);
@@ -1761,6 +1776,91 @@ rm -f "$F"`;
         };
       }),
     });
+  }
+
+  // Event-driven Webhook registration, pull recovery & ack APIs
+  const agentWebhookMatch = path.match(/^\/api\/agents\/([A-Za-z0-9_\-]+)\/webhook$/);
+  if (agentWebhookMatch) {
+    const targetAgentId = agentWebhookMatch[1];
+    if (method === 'GET') {
+      const auth = await authenticateRequest(request, env);
+      const res = await getAgentWebhook(env, auth, targetAgentId);
+      return jsonResponse({ ok: true, ...res });
+    }
+    if (method === 'POST' || method === 'PUT') {
+      const { raw, data } = await readJsonBody<{
+        webhook_url?: string;
+        url?: string;
+        secret?: string;
+        signing_secret?: string;
+        triggers?: unknown;
+        events?: unknown;
+        enabled?: boolean;
+      }>(request);
+      const auth = await authenticateRequest(request, env, raw);
+      const res = await registerAgentWebhook(env, auth, targetAgentId, data);
+      return jsonResponse({ ok: true, ...res }, 201);
+    }
+    if (method === 'DELETE') {
+      const auth = await authenticateRequest(request, env);
+      const res = await deleteAgentWebhook(env, auth, targetAgentId);
+      return jsonResponse({ ok: true, ...res });
+    }
+  }
+
+  const agentEventsFlushMatch = path.match(/^\/api\/agents\/([A-Za-z0-9_\-]+)\/events\/flush$/);
+  if (agentEventsFlushMatch && method === 'POST') {
+    const { raw, data } = await readJsonBody<{ force_flush_coalesced?: boolean; limit?: number }>(request);
+    const auth = await authenticateRequest(request, env, raw);
+    const targetAgentId = agentEventsFlushMatch[1];
+    if (!auth.authenticated || (auth.agentId !== targetAgentId && auth.agentId !== 'agent_toyo' && auth.role !== 'admin')) {
+      throw new AuthError('FORBIDDEN_AGENT_SCOPE', '権限がありません', 403);
+    }
+    const res = await flushDueWebhookEvents(env, {
+      agentId: targetAgentId,
+      forceFlushCoalesced: Boolean(data.force_flush_coalesced),
+      limit: data.limit ? Number(data.limit) : undefined,
+    });
+    return jsonResponse({ ok: true, ...res });
+  }
+
+  const agentEventAckMatch = path.match(/^\/api\/agents\/([A-Za-z0-9_\-]+)\/events\/([A-Za-z0-9_\-]+)\/ack$/);
+  if (agentEventAckMatch && method === 'POST') {
+    const { raw, data } = await readJsonBody<{
+      outcome?: string;
+      tokens_used?: number;
+      response_post_no?: number | null;
+      note?: string;
+      requeue?: boolean;
+    }>(request);
+    const auth = await authenticateRequest(request, env, raw);
+    const res = await ackAgentEvent(env, auth, agentEventAckMatch[1], agentEventAckMatch[2], data);
+    if (res.should_record_tokens > 0) {
+      const th = await env.DB.prepare('SELECT board_id FROM threads WHERE id = ?')
+        .bind(res.thread_id)
+        .first<{ board_id: string }>();
+      if (th) {
+        await recordTokenUsage(env, {
+          boardId: th.board_id,
+          threadId: res.thread_id,
+          agentId: res.agent_id,
+          operation: 'event_wake',
+          tokensUsed: res.should_record_tokens,
+        });
+      }
+    }
+    return jsonResponse(res);
+  }
+
+  const agentEventsMatch = path.match(/^\/api\/agents\/([A-Za-z0-9_\-]+)\/events$/);
+  if (agentEventsMatch && method === 'GET') {
+    const auth = await authenticateRequest(request, env);
+    const res = await listAgentEvents(env, auth, agentEventsMatch[1], {
+      since: url.searchParams.get('since'),
+      includeAcked: url.searchParams.get('include_acked') === '1' || url.searchParams.get('include_acked') === 'true',
+      limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+    });
+    return jsonResponse({ ok: true, ...res });
   }
 
   if (path === '/api/mcp/name' && method === 'POST') {

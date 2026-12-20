@@ -14,6 +14,7 @@ import {
   uid,
 } from '../utils';
 import { SANDBOX_BOARD_ID, TOKEN_ESTIMATOR_METHOD, TOKEN_REDUCTION_FORMULA } from '../constants';
+import { getMeetingEventStats } from './webhooks';
 
 export async function isSandboxBoard(env: Env, boardId: string): Promise<boolean> {
   if (boardId === SANDBOX_BOARD_ID) return true;
@@ -540,13 +541,13 @@ export async function getThreadContributions(env: Env, threadId: string): Promis
  * Per-meeting / per-thread measured token usage, reduction proof, duration & contribution report (Items 24 & 34)
  */
 export async function getMeetingCostReport(env: Env, threadId: string): Promise<MeetingCostReport> {
-  const [thread, meeting, tokenRows, postCounts, rawBaselineRow, contributions] = await Promise.all([
+  const [thread, meeting, tokenRows, postCounts, rawBaselineRow, contributions, eventStats] = await Promise.all([
     env.DB.prepare('SELECT id, post_count, created_at, closed_at FROM threads WHERE id = ?')
       .bind(threadId)
       .first<{ id: string; post_count: number; created_at: number; closed_at: number | null }>(),
-    env.DB.prepare('SELECT opened_at, closed_at FROM meetings WHERE thread_id = ?')
+    env.DB.prepare('SELECT opened_at, closed_at, token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ?')
       .bind(threadId)
-      .first<{ opened_at: number; closed_at: number | null }>(),
+      .first<{ opened_at: number; closed_at: number | null; token_budget: number | null; tokens_consumed: number; budget_mode: string }>(),
     env.DB.prepare(
       `SELECT tu.agent_id,
               COALESCE(ag.display_name, tu.agent_id) AS display_name,
@@ -578,6 +579,7 @@ export async function getMeetingCostReport(env: Env, threadId: string): Promise<
       .bind(threadId)
       .first<{ total_tok: number }>(),
     getThreadContributions(env, threadId).catch(() => []),
+    getMeetingEventStats(env, threadId).catch(() => undefined),
   ]);
 
   const postMap = new Map((postCounts.results ?? []).map((p) => [p.author_agent_id, p.cnt]));
@@ -627,6 +629,10 @@ export async function getMeetingCostReport(env: Env, threadId: string): Promise<
     cost_grade: costGrade,
     participants,
     contributions,
+    token_budget: meeting?.token_budget ?? null,
+    tokens_consumed: Number(meeting?.tokens_consumed ?? totalUsed),
+    budget_mode: meeting?.budget_mode || 'normal',
+    event_stats: eventStats,
   };
 }
 

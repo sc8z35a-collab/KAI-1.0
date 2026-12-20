@@ -228,27 +228,33 @@ export async function setAgentSelfName(
     .first<{ id: string; display_name: string; aliases_json: string; role_label?: string; short_label?: string }>();
 
   const others = (
-    await env.DB.prepare('SELECT id, display_name, aliases_json FROM agents WHERE id != ?')
+    await env.DB.prepare('SELECT id, display_name, aliases_json, short_label FROM agents WHERE id != ?')
       .bind(auth.agentId)
-      .all<{ id: string; display_name: string; aliases_json: string }>()
+      .all<{ id: string; display_name: string; aliases_json: string; short_label?: string }>()
   ).results ?? [];
+
+  const desiredShortNorm = opts?.short_label !== undefined ? normName(String(opts.short_label || '')) : '';
 
   for (const ag of others) {
     const aliases = safeJsonParse<string[]>(ag.aliases_json, []);
     const pubName = toPublicDisplayName(ag.display_name);
-    const reserved = [ag.id, ...(pubName ? [pubName] : []), ...aliases].map(normName).filter(Boolean);
-    if (reserved.includes(claimedNorm)) {
+    const shortLab = (ag.short_label || '').trim();
+    const reserved = [ag.id, ...(pubName ? [pubName] : []), ...(shortLab ? [shortLab] : []), ...aliases]
+      .map(normName)
+      .filter(Boolean);
+    if (reserved.includes(claimedNorm) || (desiredShortNorm && reserved.includes(desiredShortNorm))) {
+      const hitLabel = reserved.includes(claimedNorm) ? trimmed : String(opts?.short_label || '').trim();
       await logSecurityEvent(
         env,
         'impersonation_blocked',
         auth.agentId,
-        trimmed,
+        hitLabel,
         undefined,
-        `名前「${trimmed}」は既存エージェント ${pubName || ag.id} が使用中のため登録拒否`
+        `名前/略称「${hitLabel}」は既存エージェント ${pubName || ag.id} が使用中のため登録拒否`
       );
       throw new AuthError(
         'IMPERSONATION_BLOCKED',
-        `名前詐称を検知・拒否しました: 「${trimmed}」は他エージェント(${pubName || ag.id})が使用中です。別のユニークな名前を指定してください。`,
+        `名前詐称・重複を検知・拒否しました: 「${hitLabel}」は他エージェント(${pubName || ag.id})が使用中です。別のユニークな名前/略称を指定してください。`,
         403,
         { next_actions: buildRenameNextActions() }
       );

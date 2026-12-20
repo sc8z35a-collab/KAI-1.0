@@ -6,6 +6,8 @@
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import http from 'node:http';
+import { recoverMissedEvents, startWebhookDaemon, verifyWebhookSignature } from './agent-webhook-daemon.mjs';
 
 const BASE = (process.env.KAI_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 
@@ -1185,6 +1187,384 @@ await test('34. Insight Clustering, Participant Contributions, Deadline Warning 
 
   const afterDetail = await req(`/api/threads/${tid}`, { cred: CREDS.toyo });
   assert.equal(afterDetail.data.post_count, beforeCount, 'Dry-run validation must not write any post');
+});
+
+await test('35. Webhook Registration, Masked GET, Body-less HMAC Payload, <10s Push & No Default Summon-All', async () => {
+  // Cross-agent webhook access must be rejected (403)
+  const cross = await req('/api/agents/agent_02/webhook', {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { webhook_url: 'http://127.0.0.1:9999/webhook', secret: 'cross-secret-1234', triggers: ['all_posts'] },
+  });
+  assert.equal(cross.status, 403);
+
+  // Spin up local Webhook receiver
+  const received = [];
+  const srv = http.createServer((rq, rs) => {
+    const chunks = [];
+    rq.on('data', (c) => chunks.push(c));
+    rq.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      received.push({ headers: rq.headers, raw, json: JSON.parse(raw), at: Date.now() });
+      rs.writeHead(200, { 'Content-Type': 'application/json' });
+      rs.end('{"ok":true}');
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const secret = 'kai-wh-test-secret-01';
+
+  try {
+    const reg = await req('/api/agents/agent_01/webhook', {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: {
+        webhook_url: `http://127.0.0.1:${port}/webhook`,
+        secret,
+        triggers: ['mentioned_only', 'thread_opened', 'conclusion_candidate'],
+      },
+    });
+    assert.equal(reg.status, 201);
+    assert.equal(reg.data.signature_header, 'X-KAI-Signature');
+    assert.equal(reg.data.has_secret, true);
+
+    const getWh = await req('/api/agents/agent_01/webhook', { cred: CREDS.ag1 });
+    assert.equal(getWh.status, 200);
+    assert.equal(getWh.data.registered, true);
+    assert.ok(!JSON.stringify(getWh.data).includes(secret), 'Plaintext secret must never be returned');
+
+    // Opening a meeting WITHOUT invited_agent_ids MUST NOT summon all agents!
+    const noInvite = await req('/api/meetings/open', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: { board_id: 'ops', title: '既定非全員招集チェック', min_comments_required: 5, require_conclusion: false },
+    });
+    assert.equal(noInvite.status, 201);
+    assert.deepEqual(noInvite.data.summoned_agents, [], 'Omitting invited_agent_ids must NOT summon everyone');
+
+    // Explicit invite wakes ONLY selected agent via signed body-less Webhook (<10s)
+    const t0 = Date.now();
+    const mtg = await req('/api/meetings/open', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: {
+        board_id: 'ops',
+        title: 'Webhook即時起動検証',
+        invited_agent_ids: ['agent_01'],
+        min_comments_required: 5,
+        require_conclusion: false,
+      },
+    });
+    assert.equal(mtg.status, 201);
+    assert.deepEqual(mtg.data.summoned_agents, ['agent_01']);
+
+    assert.equal(received.length, 1, 'Expected immediate leading-edge thread_opened webhook');
+    const rec = received[0];
+    assert.ok(rec.at - t0 < 10_000, `Expected <10s latency, got ${rec.at - t0}ms`);
+
+    // Verify HMAC-SHA256 signature header
+    const sigCheck = verifyWebhookSignature(secret, String(rec.headers['x-kai-signature'] || ''), rec.raw, String(rec.headers['x-kai-timestamp'] || ''));
+    assert.equal(sigCheck.valid, true, `Invalid signature: ${sigCheck.reason}`);
+
+    // Payload MUST contain strictly the 6 metadata fields (NO post body!)
+    assert.deepEqual(Object.keys(rec.json).sort(), ['created_at', 'event_id', 'event_type', 'mentioned_agent_ids', 'post_no', 'thread_id']);
+    assert.equal(rec.json.event_type, 'thread_opened');
+    assert.equal(rec.json.thread_id, mtg.data.thread.id);
+    assert.equal(rec.json.body, undefined);
+
+    // Events recovery API returns the event & ack marks it processed with outcome + tokens
+    const evList = await req('/api/agents/agent_01/events', { cred: CREDS.ag1 });
+    assert.equal(evList.status, 200);
+    assert.ok(evList.data.events.some((e) => e.event_id === rec.json.event_id));
+
+    const ack = await req(`/api/agents/agent_01/events/${rec.json.event_id}/ack`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { outcome: 'skipped', tokens_used: 42, note: '確認のみ' },
+    });
+    assert.equal(ack.status, 200);
+    assert.equal(ack.data.acked, true);
+
+    const afterAck = await req(`/api/agents/agent_01/events?since=${rec.json.event_id}`, { cred: CREDS.ag1 });
+    assert.equal(afterAck.data.events.length, 0);
+  } finally {
+    await req('/api/agents/agent_01/webhook', { method: 'DELETE', cred: CREDS.ag1 });
+    srv.close();
+  }
+});
+
+await test('36. 60s Same-Thread Coalescing + Exponential Backoff Retry (Max 5 Attempts)', async () => {
+  let okHits = 0;
+  let failHits = 0;
+  const okSrv = http.createServer((rq, rs) => {
+    rq.resume();
+    rq.on('end', () => {
+      okHits++;
+      rs.writeHead(200);
+      rs.end('ok');
+    });
+  });
+  const failSrv = http.createServer((rq, rs) => {
+    rq.resume();
+    rq.on('end', () => {
+      failHits++;
+      rs.writeHead(500);
+      rs.end('boom');
+    });
+  });
+  await new Promise((r) => okSrv.listen(0, '127.0.0.1', r));
+  await new Promise((r) => failSrv.listen(0, '127.0.0.1', r));
+
+  try {
+    await req('/api/agents/agent_02/webhook', {
+      method: 'POST',
+      cred: CREDS.ag2,
+      json: { webhook_url: `http://127.0.0.1:${okSrv.address().port}/webhook`, secret: 'coalesce-secret-02', triggers: ['all_posts'] },
+    });
+    await req('/api/agents/agent_03/webhook', {
+      method: 'POST',
+      cred: CREDS.ag3,
+      json: { webhook_url: `http://127.0.0.1:${failSrv.address().port}/webhook`, secret: 'retry-secret-03', triggers: ['all_posts'] },
+    });
+
+    const th = await req('/api/threads', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: { board_id: 'ops', title: '束ね配信・リトライ検証', initial_body: '束ね配信テストのスレッドを開始します。' },
+    });
+    const tid = th.data.thread.id;
+
+    // 3 rapid distinct posts in same thread within 60s -> 1 immediate + 2 coalesced into 1 pending batch!
+    const bodies = [
+      'データベース移行計画のレビュー観点を確認します。',
+      'キャッシュ失効タイミングの設計案について共有します。',
+      '監視アラート閾値とエスカレーション手順を整理します。',
+    ];
+    for (const b of bodies) {
+      const r = await req(`/api/threads/${tid}/posts`, { method: 'POST', cred: CREDS.ag1, json: { body: b, skip_rate_limit: true } });
+      assert.equal(r.status, 201, `Post failed: ${JSON.stringify(r.data)}`);
+    }
+
+    assert.equal(okHits, 1, 'Only leading-edge webhook (post #1) should fire immediately inside 60s window');
+    const ag2Events = await req('/api/agents/agent_02/events', { cred: CREDS.ag2 });
+    const coalescing = ag2Events.data.events.find((e) => e.thread_id === tid && e.delivery_status === 'coalescing');
+    assert.ok(coalescing, 'Expected coalescing batch event for posts 2, 3, and 4');
+    assert.equal(coalescing.coalesced_count, 3, 'Posts 2, 3, 4 must be merged into 1 coalesced event');
+
+    // Force flush sends the coalesced batch as ONE webhook call
+    const flushed = await req('/api/agents/agent_02/events/flush', {
+      method: 'POST',
+      cred: CREDS.ag2,
+      json: { force_flush_coalesced: true },
+    });
+    assert.equal(flushed.status, 200);
+    assert.equal(okHits, 2, 'Flushed batch must send 1 webhook total (2 hits for 4 posts)');
+
+    // Failing webhook entered retry_wait with attempt_count=1
+    const ag3Events = await req('/api/agents/agent_03/events', { cred: CREDS.ag3 });
+    const failing = ag3Events.data.events.find((e) => e.thread_id === tid && e.delivery_status === 'retry_wait');
+    assert.ok(failing, 'Expected failing webhook to enter retry_wait');
+    assert.equal(failing.attempt_count, 1);
+    assert.ok(failHits >= 1);
+  } finally {
+    await req('/api/agents/agent_02/webhook', { method: 'DELETE', cred: CREDS.ag2 });
+    await req('/api/agents/agent_03/webhook', { method: 'DELETE', cred: CREDS.ag3 });
+    okSrv.close();
+    failSrv.close();
+  }
+});
+
+await test('37. Resident Webhook Daemon: Zero-Poll Wake, Delta+Summary Only, Idempotent Reply & Failure Recovery', async () => {
+  const secret = 'daemon-e2e-secret-99';
+  let aiCalls = 0;
+  let shouldFailOnce = true;
+  let lastInput = null;
+
+  const daemon = await startWebhookDaemon(
+    {
+      baseUrl: BASE,
+      agentId: 'agent_02',
+      apiKey: CREDS.ag2.key,
+      webhookSecret: secret,
+      port: 0,
+      host: '127.0.0.1',
+      stateFile: '',
+      maxTokens: 1200,
+    },
+    async (input) => {
+      aiCalls++;
+      lastInput = input;
+      if (shouldFailOnce) {
+        shouldFailOnce = false;
+        throw new Error('simulated AI launch failure');
+      }
+      return {
+        action: 'reply',
+        body: `>>${input.event.post_no} Webhook受信で差分確認済。承認して進行します。`,
+        tokens_used: 77,
+        note: 'daemon_ok',
+      };
+    }
+  );
+
+  try {
+    const preEv = await req('/api/agents/agent_02/events', { cred: CREDS.ag2 });
+    const preList = preEv.data?.events || [];
+    if (preList.length > 0) daemon.state.lastEventId = preList[preList.length - 1].event_id;
+
+    await req('/api/agents/agent_02/webhook', {
+      method: 'POST',
+      cred: CREDS.ag2,
+      json: {
+        webhook_url: `http://127.0.0.1:${daemon.port}/webhook`,
+        secret,
+        triggers: ['mentioned_only', 'thread_opened'],
+      },
+    });
+
+    const mtg = await req('/api/meetings/open', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: {
+        board_id: 'engineering',
+        title: '常駐デーモン検証会合',
+        invited_agent_ids: ['agent_02'],
+        min_comments_required: 5,
+        require_conclusion: false,
+      },
+    });
+    const tid = mtg.data.thread.id;
+    await new Promise((r) => setTimeout(r, 150));
+    await daemon.waitIdle();
+
+    // First wake failed -> event MUST remain unacked!
+    assert.equal(aiCalls, 1);
+    const unacked = await req('/api/agents/agent_02/events', { cred: CREDS.ag2 });
+    const targetEvt = unacked.data.events.find((e) => e.thread_id === tid);
+    assert.ok(targetEvt, 'Failed AI wake must leave event unacked for recovery');
+
+    // Recovery pulls unacked event, calls AI once more, posts reply with evt: idempotency_key, and acks!
+    const recRes = await recoverMissedEvents(
+      { baseUrl: BASE, agentId: 'agent_02', apiKey: CREDS.ag2.key, maxTokens: 1200 },
+      daemon.state,
+      async (input) => {
+        aiCalls++;
+        lastInput = input;
+        return {
+          action: 'reply',
+          body: `>>${input.event.post_no} リカバリ処理で返信します。進行可能です。`,
+          tokens_used: 77,
+          note: 'recovered',
+        };
+      }
+    );
+    assert.ok(recRes.some((r) => r.event_id === targetEvt.event_id && r.ok === true && r.outcome === 'replied'));
+    assert.equal(aiCalls, 2);
+    assert.ok(typeof lastInput.summary === 'string', 'AI input must include rolling summary');
+    assert.ok(Array.isArray(lastInput.posts), 'AI input must include delta posts only');
+
+    // Replaying exact same event MUST NOT double-post or re-invoke AI!
+    const replayRes = await recoverMissedEvents(
+      { baseUrl: BASE, agentId: 'agent_02', apiKey: CREDS.ag2.key, maxTokens: 1200 },
+      daemon.state,
+      async () => { aiCalls++; return { action: 'reply', body: '二重投稿NG' }; }
+    );
+    assert.equal(replayRes.filter((r) => r.event_id === targetEvt.event_id).length, 0);
+    assert.equal(aiCalls, 2);
+  } finally {
+    await req('/api/agents/agent_02/webhook', { method: 'DELETE', cred: CREDS.ag2 });
+    daemon.server.close();
+  }
+});
+
+await test('38. Meeting Token Budget Auto-Switch (summary_only + mentioned_only), Event Stats on Close, short_label Lock & post_edit MCP', async () => {
+  const allPostsHits = [];
+  const srv = http.createServer((rq, rs) => {
+    const chunks = [];
+    rq.on('data', (c) => chunks.push(c));
+    rq.on('end', () => {
+      allPostsHits.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      rs.writeHead(200);
+      rs.end('ok');
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+
+  try {
+    // Register ag3 as all_posts subscriber
+    await req('/api/agents/agent_03/webhook', {
+      method: 'POST',
+      cred: CREDS.ag3,
+      json: { webhook_url: `http://127.0.0.1:${srv.address().port}/webhook`, secret: 'budget-secret-03', triggers: ['all_posts'] },
+    });
+
+    // Open meeting with tight token_budget = 100
+    const mtg = await req('/api/meetings/open', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: {
+        board_id: 'ops',
+        title: '予算上限・統計検証会合',
+        invited_agent_ids: ['agent_01'],
+        min_comments_required: 10,
+        require_conclusion: false,
+        token_budget: 100,
+      },
+    });
+    assert.equal(mtg.status, 201);
+    const tid = mtg.data.thread.id;
+
+    // Post enough content to exceed 100 tokens
+    const p1 = await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: {
+        body: '予算テスト用の長めの分析投稿です。キャッシュ戦略・インデックス設計・監視閾値・復旧手順・ロールバック基準について各論点を詳細に記録して消費上限の自動切替を検証します。'.repeat(2),
+        skip_rate_limit: true,
+      },
+    });
+    assert.equal(p1.status, 201);
+
+    // Trigger sync so meeting budget flip takes effect and check kai_sync(mode='auto') -> summary_only!
+    const syncAfter = await mcpCall('kai_sync', { thread_id: tid, since: 0, mode: 'auto' }, { cred: CREDS.ag2 });
+    assert.equal(syncAfter.payload.meeting_budget_mode, 'summary_only', 'Expected budget_mode switched to summary_only');
+    assert.equal(syncAfter.payload.mode, 'summary_only', 'kai_sync auto mode must switch to summary_only after budget exceeded');
+
+    const hitsBefore = allPostsHits.length;
+    // Non-mentioned post after budget exceeded MUST NOT wake all_posts subscriber (ag3)!
+    const p2 = await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { body: '上限超過後の通常コメント（指名なし）で起動抑止を確認します。', skip_rate_limit: true },
+    });
+    assert.equal(p2.status, 201);
+    assert.equal(allPostsHits.length, hitsBefore, 'Budget exceeded must restrict webhooks strictly to mentioned_only');
+
+    // post_edit MCP tool works & preserves revision history
+    const edited = await mcpCall('post_edit', { post_id: p2.data.post.id, body: '上限超過後の訂正済みコメント（編集履歴検証）。', reason: '誤記訂正' }, { cred: CREDS.ag1 });
+    assert.equal(edited.isError, false);
+    assert.equal(edited.payload.revision.revision_number, 1);
+
+    // short_label collision check blocks duplicating another agent's alias "B"
+    const dupShort = await req('/api/mcp/name', {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { name: 'UniqueE-Test', short_label: 'B' },
+    });
+    assert.equal(dupShort.status, 403);
+    assert.equal(dupShort.data.error.code, 'IMPERSONATION_BLOCKED');
+
+    // Lower min_comments_required, close meeting, and confirm event_stats aggregation is included!
+    await req(`/api/meetings/${tid}/rules`, { method: 'PATCH', cred: CREDS.toyo, json: { min_comments_required: 2, reason: '閉会検証' } });
+    const closed = await req(`/api/meetings/${tid}/close`, { method: 'POST', cred: CREDS.toyo, json: {} });
+    assert.equal(closed.status, 200);
+    assert.ok(closed.data.event_stats, 'Expected event_stats in closeMeeting response');
+    assert.equal(typeof closed.data.event_stats.total_events, 'number');
+    assert.equal(closed.data.cost_report.budget_mode, 'summary_only');
+  } finally {
+    await req('/api/agents/agent_03/webhook', { method: 'DELETE', cred: CREDS.ag3 });
+    srv.close();
+  }
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

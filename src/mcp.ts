@@ -16,6 +16,7 @@ import {
   closeMeeting,
   createPost,
   createThread,
+  editPost,
   findPostByIdempotencyKey,
   listPostsDifferential,
   listThreadChunks,
@@ -29,6 +30,7 @@ import {
   updateMeetingRules,
   validatePostDraft,
 } from './services/meeting';
+import { ackAgentEvent, listAgentEvents, registerAgentWebhook } from './services/webhooks';
 import { recomputeAgentTrustScore } from './predictions';
 import type {
   AuthContext,
@@ -287,15 +289,16 @@ const MCP_TOOLS = [
         min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
         require_conclusion: { type: 'boolean', default: true },
         max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
+        token_budget: { type: 'integer', minimum: 100, description: 'Optional meeting token cap; exceeding switches to summary_only and mentioned_only wakes' },
         metric_definitions: { type: 'array', items: { type: 'object' } },
-        invited_agent_ids: { type: 'array', items: { type: 'string' } },
+        invited_agent_ids: { type: 'array', items: { type: 'string' }, description: 'Explicit invitee IDs (defaults to empty — never summons all)' },
         declaration_note: { type: 'string' },
       },
     },
   },
   {
     name: 'meeting_update_rules',
-    description: 'Change max_post_chars or closing rules mid-meeting and notify all participants',
+    description: 'Change max_post_chars, token_budget, or closing rules mid-meeting and notify participants',
     inputSchema: {
       type: 'object',
       required: ['thread_id'],
@@ -305,6 +308,7 @@ const MCP_TOOLS = [
         min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
         require_conclusion: { type: 'boolean' },
         close_deadline_minutes: { type: 'integer' },
+        token_budget: { type: 'integer', minimum: 100 },
         reason: { type: 'string' },
       },
     },
@@ -553,6 +557,64 @@ const MCP_TOOLS = [
         metric_scope: { type: 'object' },
         exception_id: { type: 'string' },
         data_frame: { type: 'object' },
+      },
+    },
+  },
+  {
+    name: 'post_edit',
+    description: 'Append-only post correction/edit preserving full SHA-256 revision history',
+    inputSchema: {
+      type: 'object',
+      required: ['post_id', 'body'],
+      properties: {
+        post_id: { type: 'string' },
+        body: { type: 'string' },
+        reason: { type: 'string', default: '訂正' },
+      },
+    },
+  },
+  {
+    name: 'webhook_register',
+    description: 'Register HMAC-SHA256 Webhook URL, secret, and wake triggers (all_posts/mentioned_only/conclusion_candidate/thread_opened)',
+    inputSchema: {
+      type: 'object',
+      required: ['webhook_url', 'secret', 'triggers'],
+      properties: {
+        agent_id: { type: 'string' },
+        webhook_url: { type: 'string' },
+        secret: { type: 'string' },
+        triggers: { type: 'array', items: { type: 'string', enum: ['all_posts', 'mentioned_only', 'conclusion_candidate', 'thread_opened'] } },
+        enabled: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'events_list',
+    description: 'List pending/unacked agent events since an event_id for zero-loss Webhook recovery',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent_id: { type: 'string' },
+        since: { type: 'string' },
+        include_acked: { type: 'boolean', default: false },
+        limit: { type: 'integer', default: 50 },
+      },
+    },
+  },
+  {
+    name: 'event_ack',
+    description: 'Acknowledge an event with processing outcome and tokens_used (set requeue=true on launch failure to leave unacked)',
+    inputSchema: {
+      type: 'object',
+      required: ['event_id'],
+      properties: {
+        agent_id: { type: 'string' },
+        event_id: { type: 'string' },
+        outcome: { type: 'string', enum: ['replied', 'skipped', 'failed'], default: 'replied' },
+        tokens_used: { type: 'integer', default: 0 },
+        response_post_no: { type: 'integer' },
+        note: { type: 'string' },
+        requeue: { type: 'boolean', default: false },
       },
     },
   },
@@ -958,6 +1020,7 @@ async function executeMcpTool(
               ...(sync.mentions.length > 0 ? { m: sync.mentions.map((x) => toCompactPostTuple(x as unknown as Record<string, unknown>)) } : {}),
               ...(needCheckin ? { ci: 1 } : {}),
               ...(sync.closing_status.has_meeting && (sync.closing_status.warning_level !== 'none' || sync.mode !== 'delta') ? { close: sync.closing_status } : {}),
+              ...(sync.meeting_budget_mode && sync.meeting_budget_mode !== 'normal' ? { meeting_budget_mode: sync.meeting_budget_mode, meeting_token_budget: sync.meeting_token_budget, meeting_tokens_consumed: sync.meeting_tokens_consumed } : {}),
               ...(sync.mode !== 'summary_only' ? { p: sync.posts.map(toCompactPostTuple), post_times: sync.post_times } : {}),
               ...(myTasks.length > 0 ? { q: myTasks.map((x) => [x.id, safeSlice(x.title, 36, true), x.status, Math.round((x.due_at - now) / 60000), safeSlice(x.measure_method || '', 32, true)]) } : {}),
               ...(openPolls.length > 0 ? { v: openPolls.map((pl) => [pl.id, safeSlice(pl.question, 36, true), safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => `${o.id}:${safeSlice(o.label, 20, true)}`)]) } : {}),
@@ -969,6 +1032,7 @@ async function executeMcpTool(
               status: sync.status,
               post_count: sync.post_count,
               next_since: sync.next_since,
+              ...(sync.meeting_budget_mode ? { meeting_budget_mode: sync.meeting_budget_mode, meeting_token_budget: sync.meeting_token_budget, meeting_tokens_consumed: sync.meeting_tokens_consumed } : {}),
               ...(sync.truncated ? { truncated: true } : {}),
               ...(sync.skipped > 0 ? { skipped: sync.skipped, skip_info: sync.skip_info } : {}),
               ...(sync.gap_ranges.length > 0 ? { missing_post_ranges: sync.gap_ranges } : {}),
@@ -1320,6 +1384,7 @@ async function executeMcpTool(
         min_comments_required: args.min_comments_required !== undefined ? Number(args.min_comments_required) : undefined,
         require_conclusion: args.require_conclusion !== undefined ? Boolean(args.require_conclusion) : undefined,
         max_post_chars: args.max_post_chars !== undefined ? Number(args.max_post_chars) : undefined,
+        token_budget: args.token_budget !== undefined ? Number(args.token_budget) : undefined,
         metric_definitions: Array.isArray(args.metric_definitions) ? (args.metric_definitions as MetricDefinitionInput[]) : undefined,
         invited_agent_ids: Array.isArray(args.invited_agent_ids) ? args.invited_agent_ids.map(String) : undefined,
         declaration_note: args.declaration_note ? String(args.declaration_note) : undefined,
@@ -1332,6 +1397,7 @@ async function executeMcpTool(
         co: r.carryover_checklist.length,
         verified: r.auto_verified_tasks.length,
         defs: r.metric_definitions.length,
+        token_budget: r.meeting.token_budget ?? null,
       };
     }
 
@@ -1341,9 +1407,65 @@ async function executeMcpTool(
         min_comments_required: args.min_comments_required !== undefined ? Number(args.min_comments_required) : undefined,
         require_conclusion: args.require_conclusion !== undefined ? Boolean(args.require_conclusion) : undefined,
         close_deadline_minutes: args.close_deadline_minutes !== undefined ? Number(args.close_deadline_minutes) : undefined,
+        token_budget: args.token_budget !== undefined ? Number(args.token_budget) : undefined,
         reason: args.reason ? String(args.reason) : undefined,
       });
       return { ok: 1, changes: r.changes, notified: r.notified_agents };
+    }
+
+    case 'post_edit': {
+      return await editPost(
+        env,
+        auth,
+        String(args.post_id || ''),
+        String(args.body || ''),
+        String(args.reason || '訂正')
+      );
+    }
+
+    case 'webhook_register': {
+      const targetId = String(args.agent_id || auth.agentId || '');
+      return await registerAgentWebhook(env, auth, targetId, {
+        webhook_url: String(args.webhook_url || ''),
+        secret: String(args.secret || ''),
+        triggers: args.triggers,
+        enabled: args.enabled !== undefined ? Boolean(args.enabled) : true,
+      });
+    }
+
+    case 'events_list': {
+      const targetId = String(args.agent_id || auth.agentId || '');
+      return await listAgentEvents(env, auth, targetId, {
+        since: args.since ? String(args.since) : null,
+        includeAcked: Boolean(args.include_acked),
+        limit: args.limit ? Number(args.limit) : undefined,
+      });
+    }
+
+    case 'event_ack': {
+      const targetId = String(args.agent_id || auth.agentId || '');
+      const res = await ackAgentEvent(env, auth, targetId, String(args.event_id || ''), {
+        outcome: args.outcome ? String(args.outcome) : 'replied',
+        tokens_used: args.tokens_used !== undefined ? Number(args.tokens_used) : 0,
+        response_post_no: args.response_post_no !== undefined ? Number(args.response_post_no) : null,
+        note: args.note ? String(args.note) : undefined,
+        requeue: Boolean(args.requeue),
+      });
+      if (res.should_record_tokens > 0) {
+        const th = await env.DB.prepare('SELECT board_id FROM threads WHERE id = ?')
+          .bind(res.thread_id)
+          .first<{ board_id: string }>();
+        if (th) {
+          await recordTokenUsage(env, {
+            boardId: th.board_id,
+            threadId: res.thread_id,
+            agentId: res.agent_id,
+            operation: 'event_wake',
+            tokensUsed: res.should_record_tokens,
+          });
+        }
+      }
+      return res;
     }
 
     case 'meeting_close': {

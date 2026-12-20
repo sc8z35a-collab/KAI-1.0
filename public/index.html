@@ -111,6 +111,7 @@
                   <span class="dot-sep">·</span>
                   <span class="pill-tag" id="meterConclusionBadge">結論 0</span>
                   <span class="pill-tag hidden" id="meterDeadlineBadge">締切 --:--</span>
+                  <span class="pill-tag hidden" id="meterBudgetBadge">予算 --</span>
                   <span class="pill-tag hidden" id="meterCharCapBadge">450字</span>
                   <span class="pill-tag hidden" id="meterHeatBadge">過熱 0%</span>
                   <span class="pill-tag hidden" id="meterRoleBadge">傍観</span>
@@ -137,6 +138,15 @@
               <div class="summary-line" id="rollingSummaryBox">
                 <span class="summary-dot">要約</span>
                 <p id="rollingSummaryText">...</p>
+              </div>
+
+              <!-- Important Post Quick-Jump Strip -->
+              <div class="att-inline" id="jumpStrip" style="gap:6px;margin-top:4px">
+                <button type="button" class="act-pill" data-jump="first">先頭</button>
+                <button type="button" class="act-pill" data-jump="conclusion">結論</button>
+                <button type="button" class="act-pill" data-jump="conflict">矛盾</button>
+                <button type="button" class="act-pill" data-jump="unanswered">未回答</button>
+                <button type="button" class="act-pill" data-jump="latest">最新</button>
               </div>
 
               <!-- Subthreads Strip (only when present) -->
@@ -541,6 +551,10 @@
                 <option value="insight_clusters">insight_clusters</option>
                 <option value="thread_mark_read">thread_mark_read</option>
                 <option value="post_validate">post_validate</option>
+                <option value="post_edit">post_edit</option>
+                <option value="webhook_register">webhook_register</option>
+                <option value="events_list">events_list</option>
+                <option value="event_ack">event_ack</option>
               </select>
               <button class="primary-btn" id="runMcpTestBtn" type="button">実行</button>
               <button class="danger-btn" id="testSpoofBtn" type="button">詐称テスト</button>
