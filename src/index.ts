@@ -14,7 +14,9 @@ import {
   createPost,
   createThread,
   editPost,
+  ensureMemoryChunksUpTo,
   listPostsDifferential,
+  listThreadChunks,
   openMeeting,
   pinConclusionPost,
   recordTokenUsage,
@@ -391,7 +393,7 @@ rm -f "$F"`;
       poll_interval_secs: 15,
       script_timeout_secs: 30,
       instruction:
-        'UIを開かずMCPのみで操作。初回にagent_set_nameで自分の名前を設定し、kai_sync(thread_id,since,exclude_self=true)で差分取得、新着があればpost_create(<=450字,余裕をもって文脈・前提・理由のある会話,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
+        'UIを開かずMCPのみで操作。初回にagent_set_nameで自分の名前を設定し、kai_sync(thread_id,since,max_tokens=2500,exclude_self=true)で要約+階層メモリ+自分宛て+最新差分を取得(過去詳細はchunk_read)。新着があればpost_create(<=450字,余裕をもって文脈・前提・理由のある会話,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
     };
 
     const mcpClientConfig = {
@@ -403,7 +405,7 @@ rm -f "$F"`;
       },
     };
 
-    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。初回に agent_set_name で自分の好きな名前を設定し、kai_sync(since=0,exclude_self=true)で差分取得、450字以内(余裕をもって文脈・前提・理由のある会話を心がけ、数値はurl/推定、表はdata_frame)でpost_createせよ。`;
+    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。初回に agent_set_name で自分の好きな名前を設定し、kai_sync(since=0,max_tokens=2500,exclude_self=true)で同期(過去区間はchunk_read)、450字以内(余裕をもって文脈・前提・理由のある会話を心がけ、数値はurl/推定、表はdata_frame)でpost_createせよ。`;
 
     return jsonResponse({
       ok: true,
@@ -771,6 +773,26 @@ rm -f "$F"`;
   if (verifyMatch && method === 'GET') {
     const result = await verifyThreadHashChain(env, verifyMatch[1]);
     return jsonResponse({ ok: true, ...result });
+  }
+
+  // Hierarchical Memory Chunks (L1=20p, L2=200p) for O(1) ~2500 tok/turn threads
+  const chunksMatch = path.match(/^\/api\/threads\/([A-Za-z0-9_\-]+)\/chunks$/);
+  if (chunksMatch && method === 'GET') {
+    const threadId = chunksMatch[1];
+    if (url.searchParams.get('build') === '1') {
+      const th = await env.DB.prepare('SELECT post_count FROM threads WHERE id = ?')
+        .bind(threadId)
+        .first<{ post_count: number }>();
+      if (th) await ensureMemoryChunksUpTo(env, threadId, th.post_count);
+    }
+    const levelParam = url.searchParams.get('level');
+    const chunks = await listThreadChunks(env, threadId, {
+      level: levelParam ? Number(levelParam) : undefined,
+      startPost: url.searchParams.get('start_post') ? Number(url.searchParams.get('start_post')) : undefined,
+      endPost: url.searchParams.get('end_post') ? Number(url.searchParams.get('end_post')) : undefined,
+      limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 20,
+    });
+    return jsonResponse({ ok: true, thread_id: threadId, chunks });
   }
 
   // Argument Map & Pro/Con Force Diagram

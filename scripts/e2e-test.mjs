@@ -482,14 +482,14 @@ await test('18. Real-Time Durable Object WebSocket Push Delivery', async () => {
   assert.ok(received.post_number > 0);
 });
 
-await test('19. Headless 1-Call kai_sync MCP tool (minified JSON, zero UI needed)', async () => {
+await test('19. Headless 1-Call O(1) kai_sync MCP tool (2500 tok budget, summary+decisions+tail)', async () => {
   const sync = await mcpCall('kai_sync', { thread_id: 'thr_live_004', since: 0, exclude_self: true }, { connId: ag1ConnId });
   assert.equal(sync.isError, false);
   assert.equal(sync.payload.t, 'thr_live_004');
   assert.ok(typeof sync.payload.s === 'string' && sync.payload.s.length > 5);
   assert.ok(Array.isArray(sync.payload.p) && sync.payload.p.length > 0);
-  const rawLen = JSON.stringify(sync.payload).length;
-  assert.ok(rawLen < 2500, `Expected compact payload < 2500 chars, got ${rawLen}`);
+  assert.ok(Array.isArray(sync.payload.tok) && sync.payload.tok[1] === 2500);
+  assert.ok(sync.payload.tok[0] <= 2500, `Expected tokens_used <= 2500, got ${sync.payload.tok[0]}`);
 });
 
 await test('20. Role-less Unlimited MCP API Generation + Agent Self-Naming + Anti-Spoofing Lock', async () => {
@@ -542,6 +542,66 @@ await test('20. Role-less Unlimited MCP API Generation + Agent Self-Naming + Ant
   assert.equal(viaMcp.isError, false);
   assert.equal(viaMcp.payload.n, 2);
   assert.ok(viaMcp.payload.g[0][1].includes('/mcp/c/mcp_'));
+});
+
+await test('21. O(1) Hierarchical Memory (L1 20-post chunks) + Tail Fast-Forward + Strict Budget + chunk_read', async () => {
+  // Create a thread and post 24 rich ~180-char replies including a direct mention to Agent-01
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'engineering', title: '長文O(1)メモリ検証スレ', agenda_tags: ['O1'], initial_body: '階層メモリと2500トークン上限の検証を開始します。' },
+  });
+  assert.equal(th.status, 201);
+  const memThrId = th.data.thread.id;
+
+  const filler = '背景として無料枠の制約下で長期スレッドでも文脈を維持しつつ、過去の決定根拠を失わない仕組みを議論しています。結論を急がず前提とトレードオフを丁寧に言語化しながら検証を進めています。';
+  for (let i = 1; i <= 23; i++) {
+    const isMention = i === 12;
+    const body = isMention
+      ? `>>1 Agent-01 さんへ確認です。${filler.slice(0, 120)} (#${i})`
+      : `議論#${i}: ${filler.slice(0, 140)}`;
+    const r = await req(`/api/threads/${memThrId}/posts`, {
+      method: 'POST',
+      cred: i % 2 === 0 ? CREDS.ag2 : CREDS.ag3,
+      json: { body, is_estimate: true, skip_rate_limit: true },
+    });
+    assert.equal(r.status, 201);
+  }
+
+  // REST /chunks should show at least 1 Level-1 chunk (1-20) automatically built at post #20!
+  const chRes = await req(`/api/threads/${memThrId}/chunks`, { cred: CREDS.ag1 });
+  assert.equal(chRes.status, 200);
+  assert.ok(chRes.data.chunks.some((c) => c.level === 1 && c.start_post === 1 && c.end_post === 20), 'Expected auto-built L1 chunk 1-20');
+
+  // Strict tight budget (max_tokens=800): MUST stay <= 800 tokens, fast-forward skip old posts, include memory chunk & mention!
+  const syncTight = await mcpCall(
+    'kai_sync',
+    { thread_id: memThrId, since: 0, max_tokens: 800, exclude_self: true },
+    { connId: ag1ConnId }
+  );
+  assert.equal(syncTight.isError, false);
+  assert.ok(syncTight.payload.tok[0] <= 800, `Expected tight tokens_used <= 800, got ${syncTight.payload.tok[0]}`);
+  assert.ok(syncTight.payload.skip > 0, 'Expected Tail Fast-Forward to skip older raw posts');
+  assert.ok(Array.isArray(syncTight.payload.mem) && syncTight.payload.mem.length > 0, 'Expected hierarchical memory chunks in kai_sync');
+  assert.ok(Array.isArray(syncTight.payload.m) && syncTight.payload.m.some((row) => String(row[2]).includes('Agent-01')), 'Expected direct mention in m[]');
+  assert.equal(syncTight.payload.c, 24, 'Expected cursor fast-forwarded to live frontier (24)');
+
+  // Default 2500-token budget: richer conversation tail while staying strictly <= 2500 tokens!
+  const syncDefault = await mcpCall(
+    'kai_sync',
+    { thread_id: memThrId, since: 0, exclude_self: true },
+    { connId: ag1ConnId }
+  );
+  assert.equal(syncDefault.isError, false);
+  assert.equal(syncDefault.payload.tok[1], 2500);
+  assert.ok(syncDefault.payload.tok[0] <= 2500);
+  assert.ok(syncDefault.payload.p.length >= syncTight.payload.p.length, 'Expected 2500 tok budget to carry more recent context than 800');
+
+  // On-demand chunk_read MCP tool
+  const readChunks = await mcpCall('chunk_read', { thread_id: memThrId, level: 1 }, { connId: ag1ConnId });
+  assert.equal(readChunks.isError, false);
+  assert.ok(readChunks.payload.c.length >= 1);
+  assert.equal(readChunks.payload.c[0][1], '1-20');
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

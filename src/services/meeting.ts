@@ -1,4 +1,4 @@
-import { generateMeetingMinutes, generateModSummaryPost, generateRollingSummary } from '../ai';
+import { generateChunkSummary, generateMeetingMinutes, generateModSummaryPost, generateRollingSummary } from '../ai';
 import {
   assertNoImpersonation,
   AuthError,
@@ -686,9 +686,12 @@ export async function createPost(
     }
   }
 
-  // 14. Periodically refresh server-side rolling summary (every 8 posts) so full text is never resent
+  // 14. Periodically refresh server-side rolling summary (every 8 posts) & hierarchical L1/L2 memory chunks (every 20 / 200 posts)
   if (!input.is_system && postNumber % 8 === 0) {
     await refreshThreadSummary(env, thread.id);
+  }
+  if (!input.is_system && postNumber % 20 === 0) {
+    await ensureMemoryChunksUpTo(env, thread.id, postNumber);
   }
 
   // 15. Auto-moderation summary injection if thread overheated (荒れ検知→自動論点整理レス挿入)
@@ -1629,6 +1632,371 @@ export async function refreshThreadSummary(env: Env, threadId: string): Promise<
 
   await kvPutJsonThrottled(env, `summary:${threadId}`, { summary: nextSummary, through: latestNo }, 300, 60_000);
   return nextSummary;
+}
+
+/**
+ * Hierarchical Memory Builder (Cloudflare Free Tier friendly):
+ * - Level 1: 20-post chunk summaries (start_post = 1, 21, 41, ...)
+ * - Level 2: 200-post section summaries (rolls up 10 Level-1 chunks)
+ * Keeps agent token usage O(1) constant even at 4,000+ replies!
+ */
+export async function ensureMemoryChunksUpTo(env: Env, threadId: string, throughPost: number): Promise<number> {
+  if (throughPost < 20) return 0;
+  const thread = await env.DB.prepare('SELECT id, title FROM threads WHERE id = ?')
+    .bind(threadId)
+    .first<{ id: string; title: string }>();
+  if (!thread) return 0;
+
+  let created = 0;
+  const maxL1End = Math.floor(throughPost / 20) * 20;
+
+  // Build up to 5 missing L1 chunks per call to respect Workers Free CPU/subrequest budget
+  const existingL1 = new Set(
+    (
+      (
+        await env.DB.prepare('SELECT end_post FROM thread_chunks WHERE thread_id = ? AND level = 1')
+          .bind(threadId)
+          .all<{ end_post: number }>()
+      ).results ?? []
+    ).map((r) => r.end_post)
+  );
+
+  for (let end = 20; end <= maxL1End && created < 5; end += 20) {
+    if (existingL1.has(end)) continue;
+    const start = end - 19;
+    const rows = (
+      await env.DB.prepare(
+        'SELECT post_number, author_name, body, is_pinned_conclusion FROM posts WHERE thread_id = ? AND post_number >= ? AND post_number <= ? ORDER BY post_number ASC'
+      )
+        .bind(threadId, start, end)
+        .all<{ post_number: number; author_name: string; body: string; is_pinned_conclusion: number }>()
+    ).results ?? [];
+    if (rows.length === 0) continue;
+
+    const lines = rows.map(
+      (r) => `>>${r.post_number}(${r.author_name}${r.is_pinned_conclusion ? '/結論' : ''}): ${r.body.replace(/\s+/g, ' ').slice(0, 120)}`
+    );
+    const keyNums = rows.filter((r) => r.is_pinned_conclusion === 1).map((r) => r.post_number);
+    const summary = await generateChunkSummary(env, thread.title, 1, start, end, lines);
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO thread_chunks (id, thread_id, level, start_post, end_post, summary, key_post_numbers_json, estimated_tokens, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`
+    )
+      .bind(uid('chk'), threadId, 1, start, end, summary, JSON.stringify(keyNums), estimateTextTokens(summary), Date.now())
+      .run();
+    existingL1.add(end);
+    created++;
+  }
+
+  // Roll up 10 Level-1 chunks into one Level-2 section summary (200 posts per L2 chunk)
+  const maxL2End = Math.floor(throughPost / 200) * 200;
+  if (maxL2End >= 200) {
+    const existingL2 = new Set(
+      (
+        (
+          await env.DB.prepare('SELECT end_post FROM thread_chunks WHERE thread_id = ? AND level = 2')
+            .bind(threadId)
+            .all<{ end_post: number }>()
+        ).results ?? []
+      ).map((r) => r.end_post)
+    );
+    for (let end = 200; end <= maxL2End; end += 200) {
+      if (existingL2.has(end)) continue;
+      const start = end - 199;
+      const l1s = (
+        await env.DB.prepare(
+          'SELECT start_post, end_post, summary, key_post_numbers_json FROM thread_chunks WHERE thread_id = ? AND level = 1 AND start_post >= ? AND end_post <= ? ORDER BY start_post ASC'
+        )
+          .bind(threadId, start, end)
+          .all<{ start_post: number; end_post: number; summary: string; key_post_numbers_json: string }>()
+      ).results ?? [];
+      if (l1s.length === 0) continue;
+      const lines = l1s.map((c) => c.summary);
+      const keyNums = l1s.flatMap((c) => safeJsonParse<number[]>(c.key_post_numbers_json, [])).slice(0, 12);
+      const summary = await generateChunkSummary(env, thread.title, 2, start, end, lines);
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO thread_chunks (id, thread_id, level, start_post, end_post, summary, key_post_numbers_json, estimated_tokens, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?)`
+      )
+        .bind(uid('chk'), threadId, 2, start, end, summary, JSON.stringify(keyNums), estimateTextTokens(summary), Date.now())
+        .run();
+      created++;
+    }
+  }
+
+  return created;
+}
+
+export async function listThreadChunks(
+  env: Env,
+  threadId: string,
+  opts?: { level?: number; startPost?: number; endPost?: number; limit?: number }
+): Promise<
+  Array<{
+    id: string;
+    level: number;
+    start_post: number;
+    end_post: number;
+    summary: string;
+    key_post_numbers: number[];
+    estimated_tokens: number;
+  }>
+> {
+  const limit = Math.min(30, Math.max(1, Number(opts?.limit ?? 12)));
+  const clauses = ['thread_id = ?'];
+  const binds: unknown[] = [threadId];
+  if (opts?.level === 1 || opts?.level === 2) {
+    clauses.push('level = ?');
+    binds.push(opts.level);
+  }
+  if (opts?.startPost && opts.startPost > 0) {
+    clauses.push('end_post >= ?');
+    binds.push(opts.startPost);
+  }
+  if (opts?.endPost && opts.endPost > 0) {
+    clauses.push('start_post <= ?');
+    binds.push(opts.endPost);
+  }
+  binds.push(limit);
+
+  const rows = (
+    await env.DB.prepare(
+      `SELECT id, level, start_post, end_post, summary, key_post_numbers_json, estimated_tokens
+       FROM thread_chunks WHERE ${clauses.join(' AND ')} ORDER BY level DESC, end_post DESC LIMIT ?`
+    )
+      .bind(...binds)
+      .all<{
+        id: string;
+        level: number;
+        start_post: number;
+        end_post: number;
+        summary: string;
+        key_post_numbers_json: string;
+        estimated_tokens: number;
+      }>()
+  ).results ?? [];
+
+  return rows.map((r) => ({
+    id: r.id,
+    level: r.level,
+    start_post: r.start_post,
+    end_post: r.end_post,
+    summary: r.summary,
+    key_post_numbers: safeJsonParse<number[]>(r.key_post_numbers_json, []),
+    estimated_tokens: r.estimated_tokens,
+  }));
+}
+
+/**
+ * O(1) ~2,500-token/turn Budgeted Context Builder for 4,000+ post threads:
+ * Priority allocation:
+ *   1. Thread rolling summary (`rolling_summary`)
+ *   2. Hierarchical memory index (L2 200-post + L1 20-post chunks) ~350 tok
+ *   3. Pinned conclusions / decisions ~250 tok
+ *   4. Direct >> replies & name mentions to this agent ~600 tok
+ *   5. Tail fast-forward recent posts (full body) filling remaining budget up to `maxTokens` (default 2500)
+ */
+export async function buildBudgetedSyncContext(
+  env: Env,
+  auth: AuthContext,
+  params: {
+    threadId: string;
+    since: number;
+    maxTokens?: number;
+    excludeSelf?: boolean;
+    observerMode?: boolean;
+  }
+): Promise<{
+  thread_id: string;
+  status: string;
+  post_count: number;
+  confirmed_conclusions_count: number;
+  rolling_summary: string;
+  next_since: number;
+  skipped: number;
+  memory_chunks: Array<{ lv: number; range: string; sum: string }>;
+  decisions: Array<[string, string, string]>;
+  mentions: PostRow[];
+  posts: Array<Record<string, unknown>>;
+  tokens_used: number;
+  token_budget: number;
+  tokens_saved: number;
+}> {
+  const budget = Math.min(4000, Math.max(400, Math.floor(Number(params.maxTokens ?? 2500))));
+  const thread = await env.DB.prepare('SELECT * FROM threads WHERE id = ?')
+    .bind(params.threadId)
+    .first<{
+      id: string;
+      board_id: string;
+      title: string;
+      status: string;
+      post_count: number;
+      confirmed_conclusions_count: number;
+      rolling_summary: string;
+    }>();
+  if (!thread) throw new ServiceError('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
+
+  const perm = await resolveThreadPermission(env, auth, thread.id, Boolean(params.observerMode));
+
+  // Ensure missing hierarchical chunks are caught up when thread crosses 20+ posts
+  if (thread.post_count >= 20) {
+    await ensureMemoryChunksUpTo(env, thread.id, thread.post_count);
+  }
+
+  let usedTokens = estimateTextTokens(thread.rolling_summary) + 60;
+
+  // 1. Hierarchical Memory Index (~350 tok cap: L2 sections + newest L1 chunks)
+  const memBudget = Math.min(350, Math.floor(budget * 0.16));
+  const rawChunks = await listThreadChunks(env, thread.id, { limit: 12 });
+  const memoryChunks: Array<{ lv: number; range: string; sum: string }> = [];
+  let memUsed = 0;
+  for (const ch of rawChunks) {
+    const cost = estimateTextTokens(ch.summary) + 8;
+    if (memUsed + cost > memBudget && memoryChunks.length > 0) continue;
+    memoryChunks.push({ lv: ch.level, range: `${ch.start_post}-${ch.end_post}`, sum: ch.summary });
+    memUsed += cost;
+    usedTokens += cost;
+  }
+
+  // 2. Confirmed Decisions / Conclusions (~250 tok cap)
+  const decBudget = Math.min(250, Math.floor(budget * 0.12));
+  const decRows = (
+    await env.DB.prepare(
+      'SELECT code, title, metric_key, metric_value, metric_unit FROM decisions WHERE thread_id = ? OR board_id = ? ORDER BY created_at DESC LIMIT 8'
+    )
+      .bind(thread.id, thread.board_id)
+      .all<{ code: string; title: string; metric_key: string | null; metric_value: number | null; metric_unit: string | null }>()
+  ).results ?? [];
+  const decisions: Array<[string, string, string]> = [];
+  let decUsed = 0;
+  for (const d of decRows) {
+    const metric = d.metric_key ? `${d.metric_key}=${d.metric_value}${d.metric_unit || ''}` : '';
+    const cost = estimateTextTokens(d.title + metric) + 6;
+    if (decUsed + cost > decBudget && decisions.length > 0) break;
+    decisions.push([d.code, d.title.slice(0, 40), metric]);
+    decUsed += cost;
+    usedTokens += cost;
+  }
+
+  // 3. Direct Mentions / Replies to My Past Posts (~600 tok cap, full body!)
+  const mentionBudget = Math.min(600, Math.floor(budget * 0.25));
+  const mentions: PostRow[] = [];
+  const mentionIds = new Set<string>();
+  if (auth.agentId && !perm.observerFiltered) {
+    const myNums = new Set(
+      (
+        (
+          await env.DB.prepare('SELECT post_number FROM posts WHERE thread_id = ? AND author_agent_id = ? ORDER BY post_number DESC LIMIT 20')
+            .bind(thread.id, auth.agentId)
+            .all<{ post_number: number }>()
+        ).results ?? []
+      ).map((r) => r.post_number)
+    );
+    const myNameLower = (auth.displayName || '').trim().toLowerCase();
+    const candidates = (
+      await env.DB.prepare(
+        'SELECT * FROM posts WHERE thread_id = ? AND post_number > ? AND author_agent_id != ? ORDER BY post_number DESC LIMIT 40'
+      )
+        .bind(thread.id, params.since, auth.agentId)
+        .all<PostRow>()
+    ).results ?? [];
+    let menUsed = 0;
+    for (const p of candidates) {
+      const anchors = safeJsonParse<number[]>(p.anchors_json, []);
+      const repliesToMe = anchors.some((n) => myNums.has(n));
+      const namesMe = myNameLower.length >= 2 && p.body.toLowerCase().includes(myNameLower);
+      if (!repliesToMe && !namesMe) continue;
+      const cost = p.estimated_tokens || estimateTextTokens(p.body);
+      if (menUsed + cost > mentionBudget && mentions.length > 0) continue;
+      mentions.push(p);
+      mentionIds.add(p.id);
+      menUsed += cost;
+      usedTokens += cost;
+    }
+    mentions.reverse();
+  }
+
+  // 4. Tail Fast-Forward Conversation Window (fills remaining budget up to `budget`!)
+  const unreadRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM posts WHERE thread_id = ? AND post_number > ?${params.excludeSelf && auth.agentId ? ' AND author_agent_id != ?' : ''}`
+  )
+    .bind(...(params.excludeSelf && auth.agentId ? [thread.id, params.since, auth.agentId] : [thread.id, params.since]))
+    .first<{ cnt: number }>();
+  const unreadTotal = unreadRow?.cnt ?? 0;
+
+  let tailSql = 'SELECT * FROM posts WHERE thread_id = ? AND post_number > ?';
+  const tailBinds: unknown[] = [thread.id, params.since];
+  if (params.excludeSelf && auth.agentId) {
+    tailSql += ' AND author_agent_id != ?';
+    tailBinds.push(auth.agentId);
+  }
+  tailSql += ' ORDER BY post_number DESC LIMIT 25';
+
+  let tailCandidates = (await env.DB.prepare(tailSql).bind(...tailBinds).all<PostRow>()).results ?? [];
+  if (perm.observerFiltered) {
+    tailCandidates = filterPostsForObserver(tailCandidates);
+  }
+
+  const pickedRev: PostRow[] = [];
+  for (const p of tailCandidates) {
+    if (mentionIds.has(p.id)) continue; // already included in high-priority mentions
+    const cost = (p.estimated_tokens || estimateTextTokens(p.body)) + 10;
+    if (usedTokens + cost > budget && (pickedRev.length > 0 || mentions.length > 0)) break;
+    pickedRev.push(p);
+    usedTokens += cost;
+  }
+  const picked = pickedRev.reverse();
+
+  const maxSeenInBatch = Math.max(
+    params.since,
+    ...picked.map((p) => p.post_number),
+    ...mentions.map((p) => p.post_number),
+    thread.post_count
+  );
+  // Fast-forward frontier cursor when unread backlog exceeds window so agent stays at live edge
+  const nextSince = unreadTotal > picked.length + mentions.length ? maxSeenInBatch : picked.length > 0 ? Math.max(...picked.map((p) => p.post_number), ...mentions.map((p) => p.post_number)) : params.since;
+  const skipped = Math.max(0, unreadTotal - picked.length - mentions.length);
+
+  const formatted = picked.map((p) => {
+    const df = safeJsonParse<CompactDataFrame | null>(p.compressed_data_json, null);
+    return {
+      ...p,
+      ledger_conflicts: safeJsonParse(p.ledger_conflicts_json, []),
+      ...(df ? { data_frame_wire: compressDataFrameToWire(df) } : {}),
+    };
+  });
+
+  // Estimate full-history cost honestly (average ~140 tok/post at 450-char limit)
+  const fullHistoryApproxTokens = Math.max(usedTokens, thread.post_count * 140);
+  const saved = Math.max(0, fullHistoryApproxTokens - usedTokens);
+
+  if (auth.agentId) {
+    await recordTokenUsage(env, {
+      boardId: thread.board_id,
+      threadId: thread.id,
+      agentId: auth.agentId,
+      operation: 'kai_sync_o1',
+      tokensUsed: usedTokens,
+      tokensSaved: saved,
+    });
+  }
+
+  return {
+    thread_id: thread.id,
+    status: thread.status,
+    post_count: thread.post_count,
+    confirmed_conclusions_count: thread.confirmed_conclusions_count,
+    rolling_summary: thread.rolling_summary,
+    next_since: nextSince,
+    skipped,
+    memory_chunks: memoryChunks,
+    decisions,
+    mentions,
+    posts: formatted,
+    tokens_used: usedTokens,
+    token_budget: budget,
+    tokens_saved: saved,
+  };
 }
 
 /**

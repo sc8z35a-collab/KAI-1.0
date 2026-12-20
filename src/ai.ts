@@ -71,6 +71,42 @@ export async function generateRollingSummary(
   return parts.join(' | ').slice(0, 320);
 }
 
+/**
+ * Generate hierarchical memory chunk summary:
+ * - Level 1: compresses a 20-post span into <= 220 chars (~120 tok)
+ * - Level 2: compresses up to ten Level-1 chunks (200 posts) into <= 280 chars (~160 tok)
+ */
+export async function generateChunkSummary(
+  env: Env,
+  threadTitle: string,
+  level: 1 | 2,
+  startPost: number,
+  endPost: number,
+  sourceLines: string[]
+): Promise<string> {
+  if (sourceLines.length === 0) return `>>${startPost}-${endPost}: 記録なし`;
+
+  const maxOutChars = level === 2 ? 280 : 220;
+  const label = level === 2 ? '200レス区間要約' : '20レス要約';
+  const joined = sourceLines.slice(-25).join('\n');
+
+  const aiOut = await runFreeLlm(
+    env,
+    `あなたはKAI-1.0の階層メモリ書記です。与えられた>>${startPost}〜${endPost}の内容を日本語${maxOutChars}文字以内の${label}に圧縮してください。合意点・主要数値・未決論点・重要アンカー番号(>>N)を優先保持してください。`,
+    `スレ題: ${threadTitle}\n区間: >>${startPost}-${endPost}\n${joined}`,
+    maxOutChars
+  );
+  if (aiOut) return aiOut.replace(/\s+/g, ' ').trim().slice(0, maxOutChars);
+
+  // Deterministic extractive fallback
+  const picked = sourceLines
+    .filter((l) => l.includes('結論') || l.includes('決定') || l.includes('予測') || l.includes('反論') || l.includes('合意'))
+    .slice(0, 3);
+  const base = picked.length > 0 ? picked : sourceLines.slice(0, 2).concat(sourceLines.slice(-1));
+  const summary = base.map((l) => l.replace(/\s+/g, ' ').slice(0, 75)).join(' / ');
+  return `>>${startPost}-${endPost}: ${summary}`.slice(0, maxOutChars);
+}
+
 /** Generate auto-moderation summary post when a thread overheats (荒れ検知→自動論点整理) */
 export async function generateModSummaryPost(env: Env, threadTitle: string, recentPosts: PostRow[]): Promise<string> {
   const lines = recentPosts

@@ -3,10 +3,12 @@ import { AuthError, authenticateRequest, makeUnnamedSentinel, setAgentSelfName }
 import { autoScorePredictionsByMetric, scorePredictionById } from './predictions';
 import {
   aggregateSubthreadToParent,
+  buildBudgetedSyncContext,
   closeMeeting,
   createPost,
   createThread,
   listPostsDifferential,
+  listThreadChunks,
   openMeeting,
   pinConclusionPost,
   recordTokenUsage,
@@ -25,19 +27,35 @@ interface JsonRpcRequest {
 
 /**
  * Ultra-compact generic MCP tool definitions (zero fixed roles):
- * Each agent connects with a generated MCP URL/API key and names itself via agent_set_name or first post.
+ * O(1) ~2500 tok/turn memory budget keeps token use flat even at 4,000+ posts.
  */
 const MCP_TOOLS = [
   {
     name: 'kai_sync',
-    description: '1-call headless sync: optional self-name+summary+delta(since)+tasks+polls+close gap',
+    description: '1-call O(1) sync (<=2500 tok even at 4000+ posts): summary+chunks+decisions+mentions+tail',
     inputSchema: {
       type: 'object',
       properties: {
         thread_id: { type: 'string' },
         since: { type: 'integer', minimum: 0, default: 0 },
+        max_tokens: { type: 'integer', minimum: 400, maximum: 4000, default: 2500 },
         exclude_self: { type: 'boolean', default: true },
         name: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'chunk_read',
+    description: 'On-demand hierarchical summary chunks (L1=20p, L2=200p) for past history',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: {
+        thread_id: { type: 'string' },
+        level: { type: 'integer', enum: [1, 2] },
+        start_post: { type: 'integer', minimum: 1 },
+        end_post: { type: 'integer', minimum: 1 },
+        limit: { type: 'integer', default: 10, maximum: 30 },
       },
     },
   },
@@ -555,8 +573,8 @@ async function executeMcpTool(
     }
 
     /**
-     * 1-Call Headless Sync (zero UI needed, ultra-minimal tokens!)
-     * Optionally sets/updates own name when `name` is provided.
+     * 1-Call O(1) Headless Sync (default 2,500 tok budget even at 4,000+ posts!)
+     * Returns rolling summary + hierarchical chunks + decisions + direct mentions + tail posts + tasks + polls.
      */
     case 'kai_sync': {
       if (args.name && String(args.name).trim()) {
@@ -571,12 +589,12 @@ async function executeMcpTool(
         threadId = latest.id;
       }
       const since = Math.max(0, Number(args.since ?? 0));
-      const delta = await listPostsDifferential(env, auth, {
+      const maxTokens = args.max_tokens !== undefined ? Number(args.max_tokens) : 2500;
+      const sync = await buildBudgetedSyncContext(env, auth, {
         threadId,
         since,
-        limit: 20,
+        maxTokens,
         excludeSelf: args.exclude_self !== false,
-        compactWire: true,
       });
 
       const agentId = auth.agentId || '';
@@ -601,19 +619,39 @@ async function executeMcpTool(
       const now = Date.now();
       return {
         t: threadId,
-        st: delta.status,
-        c: delta.next_since,
-        s: delta.rolling_summary,
-        gap: [Math.max(0, 100 - delta.post_count), Math.max(0, 1 - delta.confirmed_conclusions_count)],
+        st: sync.status,
+        n: sync.post_count,
+        c: sync.next_since,
+        ...(sync.skipped > 0 ? { skip: sync.skipped } : {}),
+        s: sync.rolling_summary,
+        ...(sync.memory_chunks.length > 0 ? { mem: sync.memory_chunks } : {}),
+        ...(sync.decisions.length > 0 ? { d: sync.decisions } : {}),
+        ...(sync.mentions.length > 0 ? { m: sync.mentions.map((x) => toCompactPostTuple(x as unknown as Record<string, unknown>)) } : {}),
+        gap: [Math.max(0, 100 - sync.post_count), Math.max(0, 1 - sync.confirmed_conclusions_count)],
         ci: att && att.status !== 'present' ? 1 : 0,
-        p: delta.posts.map(toCompactPostTuple),
+        p: sync.posts.map(toCompactPostTuple),
         q: (myTasks.results ?? []).map((x) => [x.id, x.title.slice(0, 36), x.status, Math.round((x.due_at - now) / 60000)]),
         v: (openPolls.results ?? []).map((pl) => [
           pl.id,
           pl.question.slice(0, 36),
           safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => `${o.id}:${o.label.slice(0, 20)}`),
         ]),
-        sav: delta.tokens_saved,
+        tok: [sync.tokens_used, sync.token_budget],
+        sav: sync.tokens_saved,
+      };
+    }
+
+    case 'chunk_read': {
+      const threadId = String(args.thread_id || '');
+      const chunks = await listThreadChunks(env, threadId, {
+        level: args.level !== undefined ? Number(args.level) : undefined,
+        startPost: args.start_post !== undefined ? Number(args.start_post) : undefined,
+        endPost: args.end_post !== undefined ? Number(args.end_post) : undefined,
+        limit: args.limit !== undefined ? Number(args.limit) : 10,
+      });
+      return {
+        t: threadId,
+        c: chunks.map((ch) => [ch.level, `${ch.start_post}-${ch.end_post}`, ch.summary, ch.key_post_numbers]),
       };
     }
 
