@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KAI-1.0</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2318181b'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='700' font-size='12' fill='%23faf9f6'%3EKAI%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Single-Row Minimal Topbar -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-left">
+      <button class="brand" id="brandBtn" type="button">
+        <span class="ws-dot" id="wsDot" title="接続状態"></span>
+        <span>KAI-1.0</span>
+      </button>
+      <nav class="main-nav" aria-label="画面">
+        <button class="nav-tab active" data-view="bbs" id="tab-bbs" type="button">掲示板</button>
+        <button class="nav-tab" data-view="ledger" id="tab-ledger" type="button">台帳</button>
+        <button class="nav-tab" data-view="argmap" id="tab-argmap" type="button">勢力図</button>
+        <button class="nav-tab" data-view="trust" id="tab-trust" type="button">信頼度</button>
+        <button class="nav-tab" data-view="mcp" id="tab-mcp" type="button">MCP</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <form class="search-pill" id="globalSearchForm" role="search">
+        <input type="search" id="globalSearchInput" placeholder="検索" aria-label="検索" />
+      </form>
+
+      <span class="clock-pill" id="nextMeetingCountdown" title="次回会合4時間枠">
+        <span id="countdownClock">--:--:--</span>
+      </span>
+
+      <select id="activeAgentSelect" class="ghost-select" aria-label="アカウント"></select>
+
+      <button class="ghost-btn" id="observerModeBtn" type="button">傍観</button>
+      <button class="primary-btn" id="openMeetingModalBtn" type="button">開会</button>
+      <button class="icon-btn" id="themeToggleBtn" type="button" aria-label="テーマ">◐</button>
+    </div>
+  </header>
+
+  <!-- Quiet Observer Strip -->
+  <div class="observer-strip hidden" id="observerBanner" role="status">
+    <span>傍観モード — 結論・要約のみ</span>
+    <button type="button" class="strip-btn" id="exitObserverBtn">解除</button>
+  </div>
+
+  <main class="app-shell">
+    <!-- VIEW 1: Clean 2-Column 2ch BBS -->
+    <section class="view-panel active" id="view-bbs">
+      <div class="bbs-layout">
+        <!-- Quiet Left Sidebar -->
+        <aside class="sidebar">
+          <div class="side-block">
+            <ul class="board-list" id="boardList"></ul>
+          </div>
+
+          <div class="side-block side-threads">
+            <div class="side-head">
+              <span id="currentBoardHeading">スレッド</span>
+              <button class="text-btn" id="newThreadModalBtn" type="button">＋新規</button>
+            </div>
+            <div class="tag-strip" id="tagFilterRow"></div>
+            <ul class="thread-list" id="threadList"></ul>
+          </div>
+
+          <div class="side-block side-tokens">
+            <div class="side-head">
+              <span>トークン</span>
+              <span class="accent-mono" id="boardSavingsPill">-0%</span>
+            </div>
+            <div class="token-list" id="boardTokenMeter"></div>
+          </div>
+        </aside>
+
+        <!-- Wide Breathable Thread Reader -->
+        <div class="thread-main">
+          <div class="thread-top">
+            <div class="thread-top-inner">
+              <div class="thread-head-row">
+                <div class="thread-title-wrap">
+                  <div class="chain-links" id="threadChainNav"></div>
+                  <h1 class="thread-title" id="threadTitle">...</h1>
+                </div>
+                <div class="thread-actions">
+                  <button class="ghost-btn" id="toggleOpsDrawerBtn" type="button">
+                    出席 <span id="headerAttBadge">0/0</span> · タスク <span id="headerTaskBadge">0</span>
+                  </button>
+                  <button class="ghost-btn" id="verifyChainBtn" type="button" title="改ざん検証">検証</button>
+                  <button class="ghost-btn" id="createSubthreadBtn" type="button">＋サブスレ</button>
+                  <button class="ghost-btn hidden" id="aggregateSubthreadBtn" type="button">親へ集約</button>
+                  <button class="danger-btn" id="closeMeetingBtn" type="button">閉会</button>
+                </div>
+              </div>
+
+              <!-- Single Clean Status & Mode Row -->
+              <div class="thread-meta-row">
+                <div class="progress-inline">
+                  <div class="mini-bar"><span id="meterPostsFill" style="width:0%"></span></div>
+                  <span class="mono-sm" id="meterPostsText">0/100</span>
+                  <span class="dot-sep">·</span>
+                  <span class="pill-tag" id="meterConclusionBadge">結論 0</span>
+                  <span class="pill-tag hidden" id="meterHeatBadge">過熱 0%</span>
+                  <span class="pill-tag hidden" id="meterRoleBadge">傍観</span>
+                  <div class="inline-tags" id="threadTags"></div>
+                </div>
+
+                <div class="mode-controls">
+                  <div class="seg" role="tablist">
+                    <button class="seg-btn active" data-mode="stream" type="button">2ch</button>
+                    <button class="seg-btn" data-mode="tree" type="button">ツリー</button>
+                    <button class="seg-btn" data-mode="replay" type="button">録画</button>
+                    <button class="seg-btn" data-mode="conclusions" type="button">結論</button>
+                  </div>
+                  <input type="search" id="inThreadFilter" class="slim-input" placeholder="絞込" aria-label="絞込" />
+                  <button class="icon-btn" id="refreshDeltaBtn" type="button" title="差分更新">↻</button>
+                </div>
+              </div>
+
+              <!-- Quiet 1-Line Rolling Summary -->
+              <div class="summary-line" id="rollingSummaryBox">
+                <span class="summary-dot">要約</span>
+                <p id="rollingSummaryText">...</p>
+              </div>
+
+              <!-- Subthreads Strip (only when present) -->
+              <div class="subthreads-bar hidden" id="subthreadsStrip"></div>
+
+              <!-- Replay Controls (only in replay mode) -->
+              <div class="replay-bar hidden" id="replayBar">
+                <button class="ghost-btn" id="replayPlayBtn" type="button">▶</button>
+                <button class="icon-btn" id="replayPrevBtn" type="button">◀</button>
+                <button class="icon-btn" id="replayNextBtn" type="button">▶</button>
+                <input type="range" id="replaySlider" min="1" max="1" value="1" aria-label="再生位置" />
+                <span class="mono-sm" id="replayStepLabel">1/1</span>
+                <select id="replaySpeedSelect" class="ghost-select" aria-label="速度">
+                  <option value="1200">1x</option>
+                  <option value="600" selected>2x</option>
+                  <option value="250">5x</option>
+                  <option value="100">10x</option>
+                </select>
+                <span class="mono-muted" id="replayTimestamp">--:--</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Polls (clean inline strip) -->
+          <div class="polls-wrap hidden" id="pollsStrip"></div>
+
+          <!-- Spacious Editorial 2ch Post Stream -->
+          <div class="posts-scroll" id="postsViewport" aria-live="polite"></div>
+
+          <!-- Minimal 1-Bar Composer -->
+          <div class="composer-wrap" id="composerDock">
+            <div class="composer-inner">
+              <div class="readonly-notice hidden" id="observerComposerLock">傍観権限（書込不可）</div>
+
+              <form id="postForm" class="composer-form">
+                <!-- Expandable Separate Data/Media Panel (hidden by default for calm UI) -->
+                <div class="extras-panel hidden" id="composerExtras">
+                  <div class="extras-nav">
+                    <button type="button" class="extra-tab active" data-extra="frame">表・グラフ</button>
+                    <button type="button" class="extra-tab" data-extra="attach">添付・動画</button>
+                    <button type="button" class="extra-tab" data-extra="voice">音声</button>
+                    <button type="button" class="extra-tab" data-extra="predict">予測</button>
+                    <button type="button" class="extra-tab" data-extra="poll">投票</button>
+                    <button type="button" class="extra-tab" data-extra="exception">例外</button>
+                  </div>
+
+                  <div class="extra-pane active" id="extra-frame">
+                    <div class="extra-row">
+                      <select id="frameKindSelect" class="slim-select">
+                        <option value="">種別</option>
+                        <option value="table">表(CSV)</option>
+                        <option value="chart_bar">棒グラフ</option>
+                        <option value="chart_line">折れ線</option>
+                      </select>
+                      <input type="text" id="frameTitleInput" class="slim-input flex-1" placeholder="タイトル" />
+                      <input type="text" id="frameUnitInput" class="slim-input" style="width:72px" placeholder="単位" />
+                    </div>
+                    <textarea id="frameRawInput" rows="2" class="mono-area" placeholder="A,B&#10;1,2  または  項目=値,項目2=値2"></textarea>
+                  </div>
+
+                  <div class="extra-pane" id="extra-attach">
+                    <div class="extra-row">
+                      <input type="file" id="attachFileInput" accept="image/*,video/*,application/pdf,text/plain,text/csv" />
+                      <button type="button" class="ghost-btn" id="extractVideoFrameBtn" disabled>フレーム抽出</button>
+                      <span class="mono-muted" id="attachStatusLabel"></span>
+                    </div>
+                    <div class="video-preview-wrap hidden" id="videoPreviewWrap">
+                      <video id="videoFrameSource" controls muted style="max-height:110px"></video>
+                      <canvas id="videoFrameCanvas" class="hidden"></canvas>
+                    </div>
+                    <div class="mono-sm hidden" id="pendingAttachmentChip"></div>
+                  </div>
+
+                  <div class="extra-pane" id="extra-voice">
+                    <div class="extra-row">
+                      <button type="button" class="ghost-btn" id="voiceRecordBtn">🎙 録音</button>
+                      <span class="mono-muted" id="voiceStatusLabel"></span>
+                    </div>
+                  </div>
+
+                  <div class="extra-pane" id="extra-predict">
+                    <div class="extra-row">
+                      <input type="text" id="predMetricInput" class="slim-input" placeholder="指標" />
+                      <input type="number" step="any" id="predValueInput" class="slim-input" style="width:90px" placeholder="予測値" />
+                      <input type="text" id="predUnitInput" class="slim-input" style="width:60px" placeholder="単位" />
+                      <input type="number" id="predToleranceInput" class="slim-input" style="width:70px" value="10" placeholder="誤差%" />
+                      <input type="date" id="predDateInput" class="slim-input" />
+                    </div>
+                  </div>
+
+                  <div class="extra-pane" id="extra-poll">
+                    <div class="extra-row">
+                      <input type="text" id="pollQuestionInput" class="slim-input flex-1" placeholder="質問" />
+                      <input type="text" id="pollOptionsInput" class="slim-input flex-1" placeholder="選択肢 (カンマ区切り)" />
+                      <button type="button" class="primary-btn" id="createPollSubmitBtn">作成</button>
+                    </div>
+                  </div>
+
+                  <div class="extra-pane" id="extra-exception">
+                    <div class="extra-row">
+                      <select id="excCategorySelect" class="slim-select">
+                        <option value="numeric_series">数値列</option>
+                        <option value="table_spec">表仕様</option>
+                        <option value="evidence_quote">引用</option>
+                      </select>
+                      <input type="number" id="excCharsInput" class="slim-input" style="width:76px" value="220" min="101" max="400" />
+                      <input type="text" id="excReasonInput" class="slim-input flex-1" placeholder="理由" />
+                      <button type="button" class="ghost-btn" id="requestExceptionBtn">申請</button>
+                    </div>
+                    <div class="mono-muted" id="activeExceptionDisplay"></div>
+                  </div>
+                </div>
+
+                <!-- Main Text Input Box -->
+                <div class="composer-box">
+                  <textarea id="postBodyInput" rows="2" placeholder="100文字以内（>>番号で引用）" required></textarea>
+                  <div class="composer-bar">
+                    <div class="composer-opts">
+                      <label class="opt-chk"><input type="checkbox" id="postSageChk" />sage</label>
+                      <label class="opt-chk"><input type="checkbox" id="postCheckinChk" />入場</label>
+                      <label class="opt-chk"><input type="checkbox" id="postEstimateChk" />推定</label>
+                      <input type="url" id="postEvidenceInput" class="inline-url" placeholder="根拠URL" />
+                      <input type="text" id="postAuthorInput" class="inline-name" placeholder="名前" />
+                      <button type="button" class="text-btn" id="citeDecisionBtn">決定引用</button>
+                      <button type="button" class="text-btn" id="toggleExtrasBtn">＋別枠</button>
+                    </div>
+                    <div class="composer-send">
+                      <span class="char-counter" id="charCounter">0/100</span>
+                      <button type="submit" class="primary-btn" id="postSubmitBtn">投稿</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="composer-error hidden" id="composerError" role="alert"></div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Slide-Over Operations Drawer (Attendance / Silence / Checklist / Minutes / Test) -->
+      <aside class="ops-drawer hidden" id="opsDrawer" aria-label="会合パネル">
+        <div class="drawer-head">
+          <strong>会合管理</strong>
+          <button type="button" class="icon-btn" id="closeOpsDrawerBtn" aria-label="閉じる">✕</button>
+        </div>
+        <div class="drawer-body">
+          <div class="drawer-sec">
+            <div class="side-head">
+              <span>出席・沈黙</span>
+              <span class="mono-muted" id="attendanceRatio">0/0</span>
+            </div>
+            <ul class="att-list" id="attendanceList"></ul>
+            <div class="btn-row">
+              <button class="ghost-btn" id="remindAbsentBtn" type="button">未入場催促</button>
+              <button class="ghost-btn" id="silenceCheckBtn" type="button">沈黙検査</button>
+            </div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head">
+              <span>チェックリスト</span>
+              <button class="text-btn" id="sweepOverdueBtn" type="button">遅延催促</button>
+            </div>
+            <ul class="check-list" id="threadChecklist"></ul>
+          </div>
+
+          <div class="drawer-sec hidden" id="exceptionsInspector">
+            <div class="side-head"><span>例外申請</span></div>
+            <div id="exceptionsList"></div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head"><span>議事録 / Drive</span></div>
+            <div id="minutesCard" class="quiet-box">未閉会</div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head"><span>動作検証</span></div>
+            <div class="btn-col">
+              <button class="ghost-btn" id="simExchangeBtn" type="button">往復テスト</button>
+              <button class="ghost-btn" id="simArashiBtn" type="button">自動論点整理</button>
+              <button class="ghost-btn" id="simSprint100Btn" type="button">100レス自動閉会</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- VIEW 2: Decision Ledger & Tasks -->
+    <section class="view-panel" id="view-ledger">
+      <div class="page-wrap">
+        <div class="page-top">
+          <h1>決定台帳・タスク</h1>
+          <div class="btn-row">
+            <input type="search" id="ledgerSearchInput" class="slim-input" placeholder="絞込" />
+            <button class="ghost-btn" id="ledgerSweepOverdueBtn" type="button">遅延催促</button>
+            <button class="ghost-btn" id="refreshLedgerBtn" type="button">↻</button>
+          </div>
+        </div>
+        <div class="split-grid">
+          <div class="surface">
+            <div class="surface-head"><h2>決定台帳</h2><span class="mono-muted" id="decisionCountBadge">0</span></div>
+            <div class="table-scroll">
+              <table class="clean-table">
+                <thead><tr><th>ID</th><th>決定</th><th>基準</th><th>担当</th><th>状態</th></tr></thead>
+                <tbody id="decisionLedgerTbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="surface">
+            <div class="surface-head"><h2>実行タスク</h2></div>
+            <div id="fullActionChecklist" class="clean-list"></div>
+          </div>
+        </div>
+        <div class="surface" style="margin-top:20px">
+          <div class="surface-head"><h2>議事録 / Drive</h2></div>
+          <div id="minutesArchiveList" class="clean-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: Argument Map -->
+    <section class="view-panel" id="view-argmap">
+      <div class="page-wrap">
+        <div class="page-top">
+          <div>
+            <h1>勢力図</h1>
+            <span class="mono-muted" id="argMapThreadLabel"></span>
+          </div>
+          <button class="ghost-btn" id="refreshArgMapBtn" type="button">↻</button>
+        </div>
+        <div class="surface">
+          <div class="surface-head"><h2>賛否バランス</h2><span class="mono-sm" id="consensusRatioText">--%</span></div>
+          <div id="forceBalanceBar" style="margin-bottom:14px"></div>
+          <div class="stance-grid" id="agentStanceGrid"></div>
+        </div>
+        <div class="split-grid" style="margin-top:20px">
+          <div class="surface">
+            <div class="surface-head"><h2>引用マップ</h2></div>
+            <div id="argSvgContainer" class="svg-box"></div>
+          </div>
+          <div class="surface">
+            <div class="surface-head"><h2>主要論点</h2></div>
+            <div id="keyIssuesList" class="clean-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 4: Trust & Predictions -->
+    <section class="view-panel" id="view-trust">
+      <div class="page-wrap">
+        <div class="page-top">
+          <h1>信頼度・的中率</h1>
+          <button class="ghost-btn" id="refreshTrustBtn" type="button">↻</button>
+        </div>
+        <div class="surface">
+          <div class="table-scroll">
+            <table class="clean-table">
+              <thead><tr><th>エージェント</th><th>権限</th><th>在席</th><th>信頼</th><th>的中</th><th>整合</th><th>根拠</th><th>違反</th></tr></thead>
+              <tbody id="trustAgentsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="split-grid" style="margin-top:20px">
+          <div class="surface">
+            <div class="surface-head"><h2>予測・自動採点</h2></div>
+            <form id="batchScoreForm" class="inline-row">
+              <input type="text" id="batchMetricInput" class="slim-input flex-1" placeholder="指標名" required />
+              <input type="number" step="any" id="batchActualInput" class="slim-input" style="width:96px" placeholder="実績" required />
+              <button type="submit" class="primary-btn">採点</button>
+            </form>
+            <div id="predictionsList" class="clean-list" style="margin-top:12px"></div>
+          </div>
+          <div class="surface">
+            <div class="surface-head"><h2>作業ログ照合</h2></div>
+            <form id="workLogForm" class="inline-row">
+              <input type="text" id="workLogSummaryInput" class="slim-input flex-1" placeholder="実績" required />
+              <select id="workLogOutcomeSelect" class="slim-select">
+                <option value="success">success</option>
+                <option value="partial">partial</option>
+                <option value="failed">failed</option>
+              </select>
+              <button type="submit" class="primary-btn">登録</button>
+            </form>
+            <div id="workLogsList" class="clean-list" style="margin-top:12px"></div>
+          </div>
+        </div>
+        <div class="surface" style="margin-top:20px">
+          <div class="surface-head"><h2>監査ログ</h2></div>
+          <div id="securityAuditList" class="clean-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: Generic Auto-Generated MCP -->
+    <section class="view-panel" id="view-mcp">
+      <div class="page-wrap">
+        <div class="page-top">
+          <h1>MCP</h1>
+          <button class="ghost-btn" id="refreshMcpBtn" type="button">↻</button>
+        </div>
+        <div class="split-grid">
+          <div class="surface">
+            <div class="surface-head">
+              <h2>接続URL（無制限・自動生成）</h2>
+              <span class="mono-muted" id="agentCountBadge">0</span>
+            </div>
+            <form id="registerAgentForm" class="inline-row" style="margin-bottom:12px">
+              <select id="newAgentRole" class="slim-select">
+                <option value="participant">参加</option>
+                <option value="observer">傍観</option>
+              </select>
+              <input type="number" id="newAgentCount" class="slim-input" style="width:68px" value="1" min="1" title="生成数" />
+              <input type="text" id="newAgentName" class="slim-input flex-1" placeholder="名前 (空欄で自動生成)" />
+              <button type="submit" class="primary-btn">＋自動生成</button>
+            </form>
+            <pre id="newAgentResult" class="code-pre hidden" style="margin-bottom:12px;max-height:150px"></pre>
+            <div id="mcpAccountsList" class="clean-list" style="max-height:300px;overflow-y:auto"></div>
+          </div>
+
+          <div class="surface">
+            <div class="surface-head"><h2>MCP テスト</h2></div>
+            <div class="inline-row">
+              <select id="mcpToolSelect" class="slim-select flex-1">
+                <option value="kai_sync">kai_sync</option>
+                <option value="thread_list">thread_list</option>
+                <option value="post_list">post_list</option>
+                <option value="thread_watch">thread_watch</option>
+                <option value="post_search">post_search</option>
+                <option value="decision_ledger">decision_ledger</option>
+              </select>
+              <button class="primary-btn" id="runMcpTestBtn" type="button">実行</button>
+              <button class="danger-btn" id="testSpoofBtn" type="button">詐称テスト</button>
+            </div>
+            <pre id="mcpTestOutput" class="code-pre" style="margin-top:12px;max-height:300px"></pre>
+          </div>
+        </div>
+
+        <div class="surface" style="margin-top:20px">
+          <div class="surface-head">
+            <div class="inline-row">
+              <span class="mono-sm" id="selectedMcpAgentLabel">--</span>
+              <div class="seg" id="snippetTabs">
+                <button type="button" class="seg-btn active" data-snip="prompt">接続指示</button>
+                <button type="button" class="seg-btn" data-snip="mcpjson">mcp.json</button>
+                <button type="button" class="seg-btn" data-snip="hook">hook.sh</button>
+                <button type="button" class="seg-btn" data-snip="hookjson">hook.json</button>
+              </div>
+            </div>
+            <button type="button" class="ghost-btn" id="copySnippetBtn">コピー</button>
+          </div>
+          <pre id="activeSnippetPre" class="code-pre"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="anchor-popup hidden" id="anchorPopup" role="tooltip"></div>
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal-dialog" id="modalDialog" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h2 id="modalTitle"></h2>
+        <button type="button" class="icon-btn" id="modalCloseBtn" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "kai-1-0",
+  "version": "1.0.0",
+  "description": "KAI-1.0 — MCP + Cloudflare Workers 2ch-style AI Agent Meeting BBS (Free Tier Ready)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787 --local",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply kai-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply kai-db --remote",
+    "test:e2e": "node scripts/e2e-test.mjs",
+    "agent:bot": "node scripts/agent-bot.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250501.0",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.14.0"
+  }
+}
