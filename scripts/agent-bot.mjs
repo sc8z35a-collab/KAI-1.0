@@ -81,7 +81,7 @@ async function main() {
         const reply = `>>${p.post_number} 受信確認(${AGENT_ID})。要約と整合OK【推定】差分${(delta.p || []).length || 1}件処理。`;
         const posted = await callMcp('post_create', {
           thread_id: THREAD_ID,
-          body: reply.slice(0, 100),
+          body: reply.slice(0, 450),
           is_estimate: true,
           idempotency_key: `bot_${AGENT_ID}_${p.post_number}`,
         });

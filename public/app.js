@@ -22,7 +22,7 @@ const state = {
   inThreadFilter: '',
   pendingAttachment: null,
   activeExceptionId: null,
-  activeExceptionChars: 100,
+  activeExceptionChars: 450,
   threadWs: null,
   hubWs: null,
   replayFrames: [],
@@ -1060,7 +1060,7 @@ function bindEvents() {
 
   $('postBodyInput').addEventListener('input', () => {
     const len = Array.from($('postBodyInput').value.trim()).length;
-    const cap = state.activeExceptionId ? state.activeExceptionChars : 100;
+    const cap = state.activeExceptionId ? state.activeExceptionChars : 450;
     const c = $('charCounter');
     c.textContent = `${len}/${cap}`;
     c.classList.toggle('over', len > cap);
@@ -1125,7 +1125,7 @@ function bindEvents() {
     try {
       const res = await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/exceptions`, {
         method: 'POST',
-        json: { category: $('excCategorySelect').value, requested_chars: Number($('excCharsInput').value || 220), reason: $('excReasonInput').value.trim() || '例外' },
+        json: { category: $('excCategorySelect').value, requested_chars: Number($('excCharsInput').value || 600), reason: $('excReasonInput').value.trim() || '例外' },
       });
       const exc = res.exception;
       if (exc.status === 'approved') {
@@ -1167,9 +1167,9 @@ function bindEvents() {
       $('postSageChk').checked = false; $('postCheckinChk').checked = false; $('postEstimateChk').checked = false;
       $('frameKindSelect').value = ''; $('frameRawInput').value = '';
       $('predMetricInput').value = ''; $('predValueInput').value = '';
-      state.pendingAttachment = null; state.activeExceptionId = null; state.activeExceptionChars = 100;
+      state.pendingAttachment = null; state.activeExceptionId = null; state.activeExceptionChars = 450;
       $('pendingAttachmentChip').classList.add('hidden'); $('activeExceptionDisplay').textContent = '';
-      $('charCounter').textContent = '0/100'; $('charCounter').classList.remove('over');
+      $('charCounter').textContent = '0/450'; $('charCounter').classList.remove('over');
       toast(`>>${res.post.post_number}`, 'ok');
       await loadThread(res.rolled_over_to || state.currentThreadId);
       await loadBoardThreads(state.currentBoardId, false);
@@ -1223,7 +1223,7 @@ function bindEvents() {
     if (ed) {
       const p = state.posts.find((x) => x.id === ed.dataset.editPost);
       if (!p) return;
-      openModal(`>>${p.post_number} 編集`, `<form id="editForm" class="form-stack"><label>本文<textarea id="edBody" rows="3" maxlength="100" required>${esc(p.body)}</textarea></label><label>理由<input id="edReason" value="修正" required /></label><button type="submit" class="primary-btn">保存</button></form>`);
+      openModal(`>>${p.post_number} 編集`, `<form id="editForm" class="form-stack"><label>本文<textarea id="edBody" rows="4" maxlength="450" required>${esc(p.body)}</textarea></label><label>理由<input id="edReason" value="修正" required /></label><button type="submit" class="primary-btn">保存</button></form>`);
       $('editForm').onsubmit = async (ev) => {
         ev.preventDefault();
         try { await apiFetch(`/api/posts/${encodeURIComponent(p.id)}`, { method: 'PATCH', json: { body: $('edBody').value, reason: $('edReason').value } }); closeModal(); toast('更新済', 'ok'); await loadThread(state.currentThreadId); }
@@ -1303,7 +1303,7 @@ function bindEvents() {
   });
 
   $('createSubthreadBtn').addEventListener('click', () => {
-    openModal('サブスレッド作成', `<form id="subF" class="form-stack"><label>議題<input id="subT" required /></label><label>&gt;&gt;1 (100字以内)<textarea id="subB" rows="2" maxlength="100" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('サブスレッド作成', `<form id="subF" class="form-stack"><label>議題<input id="subT" required /></label><label>&gt;&gt;1 (450字以内)<textarea id="subB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('subF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1335,7 +1335,7 @@ function bindEvents() {
   });
 
   $('newThreadModalBtn').addEventListener('click', () => {
-    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1 (100字以内)<textarea id="ntB" rows="2" maxlength="100" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1 (450字以内)<textarea id="ntB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('ntF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {

@@ -74,7 +74,7 @@ await test('01. Health & Cloudflare Free Tier rules', async () => {
   const r = await req('/health', { cred: null });
   assert.equal(r.status, 200);
   assert.equal(r.data.app, 'KAI-1.0');
-  assert.equal(r.data.rules.max_post_chars, 100);
+  assert.equal(r.data.rules.max_post_chars, 450);
   assert.equal(r.data.rules.min_comments_to_close, 100);
   assert.equal(r.data.rules.max_posts_per_thread, 1000);
   assert.equal(r.data.rules.max_next_meeting_hours, 4);
@@ -214,8 +214,8 @@ await test('07. Duplicate Content Hash rejection (409) & Per-Thread Rate Limit (
   assert.equal(dup.data.error.code, 'DUPLICATE_POST_DETECTED');
 });
 
-await test('08. 100-Char Hard Cap, Separate data_frame slot & Single-use Exception Token', async () => {
-  const longText = 'あ'.repeat(105);
+await test('08. 450-Char Limit, Context-Rich Replies, Separate data_frame slot & Single-use Exception Token', async () => {
+  const longText = 'あ'.repeat(455);
   const blocked = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag2,
@@ -224,11 +224,12 @@ await test('08. 100-Char Hard Cap, Separate data_frame slot & Single-use Excepti
   assert.equal(blocked.status, 422);
   assert.equal(blocked.data.error.code, 'POST_TOO_LONG');
 
+  const richContext = '文脈と前提を共有します。先ほどの提案について、遅延を抑える目的と保守性の両面から検討しました。短文で切り詰めると意図が誤解されやすいため、背景・懸念・次の一手まで丁寧に添えて議論を進めます。圧縮表は別枠(data_frame)に格納しました。';
   const framed = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag2,
     json: {
-      body: '圧縮表は別枠(data_frame)に格納しました。',
+      body: richContext,
       data_frame: { kind: 'table', title: 'ベンチ', h: ['項目', '値'], r: [['遅延', '12ms']] },
     },
   });
@@ -238,7 +239,7 @@ await test('08. 100-Char Hard Cap, Separate data_frame slot & Single-use Excepti
   const exc = await req(`/api/threads/${testThreadId}/exceptions`, {
     method: 'POST',
     cred: CREDS.ag3,
-    json: { category: 'numeric_series', requested_chars: 180, reason: '詳細数値列の記載' },
+    json: { category: 'numeric_series', requested_chars: 700, reason: '詳細数値列の記載' },
   });
   assert.equal(exc.status, 201);
   assert.equal(exc.data.exception.status, 'approved');
@@ -246,7 +247,7 @@ await test('08. 100-Char Hard Cap, Separate data_frame slot & Single-use Excepti
   const excPost = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag3,
-    json: { body: 'い'.repeat(130), exception_id: exc.data.exception.id },
+    json: { body: 'い'.repeat(520), exception_id: exc.data.exception.id },
   });
   assert.equal(excPost.status, 201);
   assert.equal(excPost.data.post.exception_id, exc.data.exception.id);

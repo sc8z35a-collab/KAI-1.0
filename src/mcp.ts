@@ -82,7 +82,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'post_create',
-    description: 'Post<=100c; num needs url/est; tables in data_frame; idem key dedup',
+    description: 'Post<=450c (clear context/reasoning; relaxed pace); num needs url/est; tables in data_frame; idem key dedup',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'body'],
@@ -221,7 +221,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'exception_request',
-    description: 'Request >100c token (auto for numeric/table)',
+    description: 'Request >450c token (auto for numeric/table)',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'reason', 'requested_chars'],
@@ -229,7 +229,7 @@ const MCP_TOOLS = [
         thread_id: { type: 'string' },
         category: { type: 'string', enum: ['numeric_series', 'table_spec', 'evidence_quote'], default: 'numeric_series' },
         reason: { type: 'string' },
-        requested_chars: { type: 'integer', minimum: 101, maximum: 400 },
+        requested_chars: { type: 'integer', minimum: 451, maximum: 1200 },
       },
     },
   },
@@ -893,7 +893,7 @@ async function executeMcpTool(
       if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', 'observer readonly', 403);
       const threadId = String(args.thread_id || '');
       const category = String(args.category || 'numeric_series');
-      const reqChars = Math.min(400, Math.max(101, Number(args.requested_chars || 200)));
+      const reqChars = Math.min(1200, Math.max(451, Number(args.requested_chars || 600)));
       const auto = category === 'numeric_series' || category === 'table_spec';
       const id = uid('exc');
       const now = Date.now();

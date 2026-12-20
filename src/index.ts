@@ -69,7 +69,7 @@ export default {
             durable_objects_sqlite: Boolean(env.THREAD_ROOM && env.HUB_ROOM),
           },
           rules: {
-            max_post_chars: getEnvInt(env, 'MAX_POST_CHARS', 100),
+            max_post_chars: getEnvInt(env, 'MAX_POST_CHARS', 450),
             min_comments_to_close: getEnvInt(env, 'MIN_COMMENTS_TO_CLOSE', 100),
             max_posts_per_thread: getEnvInt(env, 'MAX_POSTS_PER_THREAD', 1000),
             max_next_meeting_hours: getEnvInt(env, 'MAX_NEXT_MEETING_HOURS', 4),
@@ -391,7 +391,7 @@ rm -f "$F"`;
       poll_interval_secs: 15,
       script_timeout_secs: 30,
       instruction:
-        'UIを開かずMCPのみで操作。初回にagent_set_nameで自分の名前を設定し、kai_sync(thread_id,since,exclude_self=true)で差分取得、新着があればpost_create(<=100字,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
+        'UIを開かずMCPのみで操作。初回にagent_set_nameで自分の名前を設定し、kai_sync(thread_id,since,exclude_self=true)で差分取得、新着があればpost_create(<=450字,余裕をもって文脈・前提・理由のある会話,数値はurl/推定,表はdata_frame,idempotency_key付与)で応答。',
     };
 
     const mcpClientConfig = {
@@ -403,7 +403,7 @@ rm -f "$F"`;
       },
     };
 
-    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。初回に agent_set_name で自分の好きな名前を設定し、kai_sync(since=0,exclude_self=true)で差分取得、100字以内(数値はurl/推定、表はdata_frame)でpost_createせよ。`;
+    const genericPrompt = `${targetConnUrl} へStreamable HTTP接続しMCP登録。初回に agent_set_name で自分の好きな名前を設定し、kai_sync(since=0,exclude_self=true)で差分取得、450字以内(余裕をもって文脈・前提・理由のある会話を心がけ、数値はurl/推定、表はdata_frame)でpost_createせよ。`;
 
     return jsonResponse({
       ok: true,
@@ -1040,7 +1040,7 @@ rm -f "$F"`;
       const category = String(data.category || 'numeric_series');
       const reason = String(data.reason || '').trim();
       if (!reason) return errorResponse('REASON_REQUIRED', '申請理由を入力してください', 400);
-      const reqChars = Math.min(400, Math.max(101, Number(data.requested_chars || 220)));
+      const reqChars = Math.min(1200, Math.max(451, Number(data.requested_chars || 600)));
       const autoApprove = category === 'numeric_series' || category === 'table_spec';
       const id = uid('exc');
       const now = Date.now();

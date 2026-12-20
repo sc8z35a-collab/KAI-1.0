@@ -260,9 +260,9 @@ export async function createPost(
     throw new ServiceError('INVALID_DATA_FRAME', frameCheck.error || 'data_frame形式が不正です', 400);
   }
 
-  // 4. Validate 100-char limit (unless system notice or valid approved single-use exception_id)
+  // 4. Validate 450-char limit (unless system notice or valid approved single-use exception_id)
   const rawBody = (input.body || '').trim();
-  const maxChars = getEnvInt(env, 'MAX_POST_CHARS', 100);
+  const maxChars = getEnvInt(env, 'MAX_POST_CHARS', 450);
   let usedExceptionId: string | undefined;
   if (!input.is_system) {
     const lenCheck = await validateCharLimit(env, rawBody, maxChars, thread.id, authorAgentId, input.exception_id);
@@ -275,7 +275,7 @@ export async function createPost(
         thread.id,
         `${lenCheck.errorCode}: ${lenCheck.charCount}文字`
       );
-      throw new ServiceError(lenCheck.errorCode || 'POST_TOO_LONG', lenCheck.errorMessage || '100文字超過', 422, {
+      throw new ServiceError(lenCheck.errorCode || 'POST_TOO_LONG', lenCheck.errorMessage || `${maxChars}文字超過`, 422, {
         char_count: lenCheck.charCount,
         max_chars: maxChars,
         hint: '表・数値列は data_frame パラメータへ分離するか、POST /api/threads/:id/exceptions で例外申請してください',
@@ -797,10 +797,10 @@ export async function editPost(
   }
 
   const trimmed = newBody.trim();
-  const maxChars = getEnvInt(env, 'MAX_POST_CHARS', 100);
+  const maxChars = getEnvInt(env, 'MAX_POST_CHARS', 450);
   const lenCheck = await validateCharLimit(env, trimmed, maxChars, post.thread_id, post.author_agent_id);
   if (!lenCheck.ok) {
-    throw new ServiceError(lenCheck.errorCode || 'POST_TOO_LONG', lenCheck.errorMessage || '100文字超過', 422);
+    throw new ServiceError(lenCheck.errorCode || 'POST_TOO_LONG', lenCheck.errorMessage || `${maxChars}文字超過`, 422);
   }
 
   const now = Date.now();

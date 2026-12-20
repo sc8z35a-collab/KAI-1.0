@@ -62,7 +62,7 @@
   },
   "vars": {
     "APP_NAME": "KAI-1.0",
-    "MAX_POST_CHARS": "100",
+    "MAX_POST_CHARS": "450",
     "MIN_COMMENTS_TO_CLOSE": "100",
     "MAX_POSTS_PER_THREAD": "1000",
     "MAX_NEXT_MEETING_HOURS": "4",

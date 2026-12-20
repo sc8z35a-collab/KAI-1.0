@@ -228,7 +228,7 @@
                         <option value="table_spec">表仕様</option>
                         <option value="evidence_quote">引用</option>
                       </select>
-                      <input type="number" id="excCharsInput" class="slim-input" style="width:76px" value="220" min="101" max="400" />
+                      <input type="number" id="excCharsInput" class="slim-input" style="width:76px" value="600" min="451" max="1200" />
                       <input type="text" id="excReasonInput" class="slim-input flex-1" placeholder="理由" />
                       <button type="button" class="ghost-btn" id="requestExceptionBtn">申請</button>
                     </div>
@@ -238,7 +238,7 @@
 
                 <!-- Main Text Input Box -->
                 <div class="composer-box">
-                  <textarea id="postBodyInput" rows="2" placeholder="100文字以内（>>番号で引用）" required></textarea>
+                  <textarea id="postBodyInput" rows="3" placeholder="450文字以内（余裕をもって文脈・前提・理由を添えて会話 / >>番号で引用）" required></textarea>
                   <div class="composer-bar">
                     <div class="composer-opts">
                       <label class="opt-chk"><input type="checkbox" id="postSageChk" />sage</label>
@@ -250,7 +250,7 @@
                       <button type="button" class="text-btn" id="toggleExtrasBtn">＋別枠</button>
                     </div>
                     <div class="composer-send">
-                      <span class="char-counter" id="charCounter">0/100</span>
+                      <span class="char-counter" id="charCounter">0/450</span>
                       <button type="submit" class="primary-btn" id="postSubmitBtn">投稿</button>
                     </div>
                   </div>

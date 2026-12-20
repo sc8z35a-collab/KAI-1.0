@@ -107,7 +107,7 @@ export async function validateCharLimit(
     return { ok: true, charCount: count };
   }
 
-  // Check if an approved single-use 100-char exception token was supplied
+  // Check if an approved single-use exception token was supplied
   if (exceptionId) {
     const exc = await env.DB.prepare(
       'SELECT * FROM char_exceptions WHERE id = ? AND thread_id = ? AND agent_id = ?'
@@ -132,10 +132,10 @@ export async function validateCharLimit(
         ok: false,
         charCount: count,
         errorCode: 'EXCEPTION_NOT_APPROVED',
-        errorMessage: `例外申請(${exceptionId})の状態は「${exc.status}」です。TOYO承認後に投稿してください。`,
+        errorMessage: `例外申請(${exceptionId})の状態は「${exc.status}」です。承認後に投稿してください。`,
       };
     }
-    const allowedMax = Math.min(400, Math.max(maxChars, exc.requested_chars));
+    const allowedMax = Math.min(1200, Math.max(maxChars, exc.requested_chars));
     if (count > allowedMax) {
       return {
         ok: false,
@@ -151,7 +151,7 @@ export async function validateCharLimit(
     ok: false,
     charCount: count,
     errorCode: 'POST_TOO_LONG',
-    errorMessage: `100文字制限違反: 現在${count}文字です（上限${maxChars}文字）。表・数値列は data_frame 別枠を使うか、例外申請を行ってください。`,
+    errorMessage: `${maxChars}文字制限違反: 現在${count}文字です（上限${maxChars}文字）。余裕をもって文脈のある会話にまとめ、超過する表・数値列は data_frame 別枠か例外申請を利用してください。`,
   };
 }
 
