@@ -18,12 +18,15 @@ const state = {
   activeSnippet: 'prompt',
   activeAgentId: 'agent_toyo',
   observerMode: false,
+  showArchived: false,
+  labThemeFilter: '',
+  labStatusFilter: '',
   threadViewMode: 'stream',
   sortAsc: true,
   inThreadFilter: '',
   pendingAttachment: null,
   activeExceptionId: null,
-  activeExceptionChars: 450,
+  activeExceptionChars: 600,
   tokenMeterMode: 'meeting',
   pendingIdemKey: null,
   outbox: JSON.parse(localStorage.getItem('kai_outbox') || '[]'),
@@ -56,7 +59,7 @@ function renderOutboxBar() {
 function getCurrentMaxChars() {
   return state.activeExceptionId
     ? state.activeExceptionChars
-    : Number(state.threadData?.meeting?.max_post_chars ?? state.threadData?.thread?.max_post_chars ?? 450);
+    : Number(state.threadData?.meeting?.max_post_chars ?? state.threadData?.thread?.max_post_chars ?? 600);
 }
 
 async function sha256Hex(str) {
@@ -216,7 +219,7 @@ function renderBoards() {
   $('boardList').innerHTML = state.boards
     .map(
       (b) => `<li class="board-item ${b.id === state.currentBoardId ? 'active' : ''}" data-board="${esc(b.id)}">
-        <span>${esc(b.name.replace(/板$/, ''))}${Number(b.is_sandbox) === 1 ? '<span class="sandbox-badge">TEST</span>' : ''}</span>
+        <span>${esc(b.name.replace(/板$/, ''))}${Number(b.is_sandbox) === 1 ? '<span class="sandbox-badge">TEST</span>' : ''}${Number(b.is_lab) === 1 ? '<span class="lab-badge high">研究</span>' : ''}</span>
         <span class="mono-muted">${b.thread_count || 0}</span>
       </li>`
     )
@@ -226,7 +229,12 @@ function renderBoards() {
 async function loadBoardThreads(boardId, autoSelect = false) {
   state.currentBoardId = boardId;
   renderBoards();
-  const q = state.activeTagFilter ? `?tag=${encodeURIComponent(state.activeTagFilter)}` : '';
+  const params = new URLSearchParams();
+  if (state.activeTagFilter) params.set('tag', state.activeTagFilter);
+  if (state.showArchived) params.set('include_archived', '1');
+  const q = params.toString() ? `?${params.toString()}` : '';
+  const archBtn = $('toggleArchivedBtn');
+  if (archBtn) archBtn.textContent = state.showArchived ? '保存中' : '保存';
   const [thrRes, tokRes] = await Promise.all([
     apiFetch(`/api/boards/${encodeURIComponent(boardId)}/threads${q}`),
     apiFetch(`/api/boards/${encodeURIComponent(boardId)}/tokens`),
@@ -252,18 +260,36 @@ function renderTagFilters() {
 }
 
 function renderThreadList() {
+  const normCounts = new Map();
+  for (const t of state.threads) {
+    if (t.normalized_title) normCounts.set(t.normalized_title, (normCounts.get(t.normalized_title) || 0) + 1);
+  }
   $('threadList').innerHTML =
     state.threads.length === 0
       ? '<li class="mono-muted" style="padding:8px">なし</li>'
       : state.threads
           .map((t) => {
             const dotCls = t.status === 'closed' ? 'closed' : t.status === 'awaiting_conclusion' ? 'awaiting' : '';
-            const target = t.min_comments_required !== undefined && t.min_comments_required !== null ? t.min_comments_required : 100;
-            return `<li class="thread-item ${t.id === state.currentThreadId ? 'active' : ''} ${t.parent_thread_id ? 'is-sub' : ''}" data-thread="${esc(t.id)}">
-              <div class="thread-item-title">${t.parent_thread_id ? '↳ ' : ''}${esc(t.title)}</div>
+            const isLabRoom = t.thread_kind === 'lab_room';
+            const isLabStudy = Boolean(t.lab_study_code);
+            const isDeprio = Number(t.lab_deprioritized || 0) === 1;
+            const isDupTitle = Boolean(t.normalized_title && (normCounts.get(t.normalized_title) || 0) > 1);
+            const isCanon = Number(t.is_canonical ?? 1) === 1;
+            const canonBadge = !isLabRoom && !isLabStudy && (isDupTitle || !isCanon)
+              ? `<span class="mini-tag ${isCanon ? 'concl' : 'est'}">${isCanon ? '正' : '重複'}</span> `
+              : '';
+            const archBadge = Number(t.is_archived || 0) === 1 ? '<span class="mini-tag">閉</span> ' : '';
+            const target = isLabRoom || isLabStudy ? 0 : (t.min_comments_required !== undefined && t.min_comments_required !== null ? t.min_comments_required : 3000);
+            const labRight = isLabRoom
+              ? '<span class="lab-badge high">部屋</span>'
+              : isLabStudy
+              ? `<span class="lab-badge ${isDeprio ? 'warn' : Number(t.lab_distance) <= 2 ? 'high' : ''}">${isDeprio ? '低下' : `${t.lab_distance}手`}</span>`
+              : (t.confirmed_conclusions_count ? `結論${t.confirmed_conclusions_count}` : '');
+            return `<li class="thread-item ${t.id === state.currentThreadId ? 'active' : ''} ${t.parent_thread_id ? 'is-sub' : ''} ${isDeprio ? 'lab-deprioritized' : ''}" data-thread="${esc(t.id)}">
+              <div class="thread-item-title">${canonBadge}${archBadge}${t.parent_thread_id ? '↳ ' : ''}${esc(t.title)}</div>
               <div class="thread-item-foot">
                 <span><span class="status-dot ${dotCls}"></span>${t.post_count || 0}${target > 0 ? `/${target}` : '件'}</span>
-                <span>${t.confirmed_conclusions_count ? `結論${t.confirmed_conclusions_count}` : ''}</span>
+                <span>${labRight}</span>
               </div>
             </li>`;
           })
@@ -466,7 +492,7 @@ function renderThreadHeader() {
   $('threadChainNav').innerHTML = nav.join('');
   $('aggregateSubthreadBtn').classList.toggle('hidden', !t.parent_thread_id);
 
-  const minReq = m ? Number(m.min_comments_required ?? 100) : 100;
+  const minReq = m ? Number(m.min_comments_required ?? 3000) : 3000;
   const cnt = Number(t.post_count || 0);
   $('meterPostsFill').style.width = `${minReq > 0 ? Math.min(100, Math.round((cnt / minReq) * 100)) : 100}%`;
   $('meterPostsText').textContent = minReq > 0 ? `${cnt}/${minReq}` : `${cnt}件`;
@@ -759,6 +785,7 @@ function renderPost(p, backRefs) {
     </div>
 
     ${ie ? `<div class="internal-ev-line">内部根拠: ${esc(ie.ledger_ref || ie.source_type || '内部')}${ie.measured_at ? ` · 計測:${esc(ie.measured_at)}` : ''}${ie.sample_size !== undefined ? ` · n=${esc(ie.sample_size)}` : ''}</div>` : ''}
+    ${p.linked_decision ? `<div class="internal-ev-line">${esc(p.linked_decision.code)} → ${esc(p.linked_decision.action_status || '-')}${p.linked_decision.verification_result === 'achieved' ? '/達成' : ''}${p.linked_decision.owner_name ? ` (${esc(p.linked_decision.owner_name)})` : ''}</div>` : ''}
     ${p.evidence_warning ? `<div class="warn-line">${esc(p.evidence_warning)}</div>` : ''}
     ${p.quality_warning ? `<div class="def-warn-line">${esc(p.quality_warning)}</div>` : ''}
     ${defWarnings.map((w) => `<div class="def-warn-line">${esc(w.message)}</div>`).join('')}
@@ -892,6 +919,186 @@ function renderOpsDrawer() {
 }
 
 // ---- Secondary Views ----
+
+async function loadLabFailures(query = '') {
+  const qs = [];
+  if (query) qs.push(`q=${encodeURIComponent(query)}`);
+  if (state.labThemeFilter) qs.push(`theme_id=${encodeURIComponent(state.labThemeFilter)}`);
+  const res = await apiFetch(`/api/lab/failures${qs.length ? `?${qs.join('&')}` : ''}`);
+  const fails = res.failures || [];
+  $('labFailCountBadge').textContent = `${fails.length}件`;
+  $('labFailuresList').innerHTML =
+    fails.length === 0
+      ? '<div class="mono-muted">該当する失敗仮説なし</div>'
+      : fails
+          .map(
+            (f) => `<div class="lab-fail-card">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+                <strong>${esc(f.study_code)} ${esc(f.title)}</strong>
+                <button type="button" class="text-btn" data-jump-lab-thread="${esc(f.thread_id)}">スレを開く</button>
+              </div>
+              <div class="lab-study-sub">仮説: ${esc(f.hypothesis)}</div>
+              <div class="lab-study-sub" style="color:var(--red)">理由: ${esc(f.failure_reason || '棄却')}</div>
+              ${f.measured_result ? `<div class="mono-muted">結果: ${esc(f.measured_result)}</div>` : ''}
+            </div>`
+          )
+          .join('');
+}
+
+async function loadLabView() {
+  const qs = [`agent_id=${encodeURIComponent(state.activeAgentId)}`];
+  if (state.labThemeFilter) qs.push(`theme_id=${encodeURIComponent(state.labThemeFilter)}`);
+  if (state.labStatusFilter) qs.push(`status=${encodeURIComponent(state.labStatusFilter)}`);
+  const data = await apiFetch(`/api/lab/dashboard?${qs.join('&')}`);
+  const totals = data.totals || {};
+
+  $('labReportSummaryText').textContent = data.report_summary || '利益に直結する自動研究専用';
+  const q = data.my_quota;
+  $('labQuotaPill').textContent = q ? `本日枠 ${q.used}/${q.limit} (残${q.remaining})` : `上限 ${data.daily_limit || 3}本/日`;
+  $('labQuotaPill').className = `pill-tag ${q && q.remaining === 0 ? 'danger' : 'ok'}`;
+  $('labClearThemeBtn').classList.toggle('hidden', !state.labThemeFilter);
+
+  $('labKpiStrip').innerHTML = [
+    ['高優先研究', totals.active_prioritized ?? 0, 'accent'],
+    ['仮説', totals.hypothesis ?? 0, ''],
+    ['検証中', totals.verifying ?? 0, ''],
+    ['結論候補', totals.promotion_candidates ?? 0, 'accent'],
+    ['失敗保存', totals.failed ?? 0, 'danger'],
+    ['未解決矛盾', totals.contradictions ?? 0, (totals.contradictions || 0) > 0 ? 'warn' : ''],
+    ['低優先/遠', totals.deprioritized ?? 0, 'warn'],
+    ['消費tok', (totals.total_tokens_used ?? 0).toLocaleString(), ''],
+  ]
+    .map(([lbl, val, cls]) => `<div class="lab-kpi"><div class="k-label">${esc(lbl)}</div><div class="k-val ${cls}">${esc(val)}</div></div>`)
+    .join('');
+
+  $('labThemesGrid').innerHTML = (data.themes || [])
+    .filter((t) => t.id !== 'off_theme' || (t.study_count || 0) > 0)
+    .map((t) => {
+      const rankCls = t.profit_rank === 1 ? 'r1' : t.profit_rank === 2 ? 'r2' : t.profit_rank === 3 ? 'r3' : '';
+      return `<div class="lab-theme-card ${state.labThemeFilter === t.id ? 'active' : ''}" data-lab-theme="${esc(t.id)}">
+        <div class="lab-theme-head">
+          <span class="lab-rank-pill ${rankCls}">${t.profit_rank <= 5 ? `優先${t.profit_rank}` : '他'}</span>
+          ${t.room_thread_id ? `<button type="button" class="text-btn" data-jump-lab-thread="${esc(t.room_thread_id)}">部屋を開く →</button>` : '<span class="mono-muted">低優先</span>'}
+        </div>
+        <div class="lab-theme-title">${esc(t.name)}</div>
+        <div class="lab-theme-desc">${esc(t.description)}</div>
+        <div class="lab-theme-stats">
+          <span>研究 ${t.study_count || 0}</span>
+          <span>結論 ${t.concluded_count || 0} / 失敗 ${t.failed_count || 0}</span>
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  const promos = data.promotions || [];
+  const candCount = promos.filter((p) => p.status === 'candidate').length;
+  $('labPromoCountBadge').textContent = `${candCount}件`;
+  $('labPromotionsList').innerHTML =
+    promos.length === 0
+      ? '<div class="mono-muted">持ち上げ候補なし</div>'
+      : promos
+          .map(
+            (p) => `<div class="lab-promo-row">
+              <div style="flex:1;min-width:220px">
+                <div><strong>${esc(p.study_code)} ${esc(p.title)}</strong> <span class="pill-tag ${p.status === 'promoted' ? 'ok' : p.status === 'dismissed' ? '' : 'warn'}">${esc(p.status)}</span> <span class="lab-badge high">${esc(p.profit_distance_steps)}手</span></div>
+                <div class="lab-study-sub">${esc(p.conclusion_summary)}</div>
+                <div class="mono-muted">${esc(p.rationale || '')}${p.promoted_thread_id ? ` → 持ち上げ済` : ''}</div>
+              </div>
+              <div class="btn-row" style="margin:0">
+                ${p.status === 'candidate'
+                  ? `<button type="button" class="primary-btn" data-lab-promote="${esc(p.id)}">会合へ持ち上げ</button>
+                     <button type="button" class="ghost-btn" data-lab-dismiss="${esc(p.id)}">見送り</button>`
+                  : p.promoted_thread_id
+                  ? `<button type="button" class="ghost-btn" data-jump-thread="${esc(p.promoted_thread_id)}">会合を開く</button>`
+                  : ''}
+              </div>
+            </div>`
+          )
+          .join('');
+
+  const studies = data.studies || [];
+  $('labStudiesTbody').innerHTML =
+    studies.length === 0
+      ? '<tr><td colspan="5" class="mono-muted">該当研究なし</td></tr>'
+      : studies
+          .map((s) => {
+            const miss = (s.missing_fields || []).length ? `<div class="lab-missing-tag">未記入: ${esc(s.missing_fields.join('・'))}</div>` : '';
+            const staleBadge = s.stale_status === 'overdue' ? '<span class="lab-badge danger">期限超過</span>' : s.stale_status === 'stalled' ? '<span class="lab-badge warn">放置</span>' : '';
+            const contrBadge = (s.contradiction_count || 0) > 0 ? `<span class="lab-badge danger">矛盾${s.contradiction_count}</span>` : '';
+            const evBadge = s.evidence_status === 'verified' ? '<span class="lab-badge high">根拠済</span>' : s.evidence_status === 'estimate' ? '<span class="lab-badge warn">推定</span>' : '<span class="lab-badge danger">根拠欠</span>';
+            const bundleBadge = (s.bundled_count || 0) > 0 ? `<span class="lab-badge">束ね+${s.bundled_count}</span>` : '';
+            return `<tr>
+              <td class="mono-sm">
+                <a href="#" data-jump-lab-thread="${esc(s.thread_id)}">${esc(s.study_code)}</a>
+                <div class="mono-muted">優先 ${esc(s.priority_score)} / 密度 ${esc(s.density_score)}</div>
+                ${evBadge}${bundleBadge}
+              </td>
+              <td>
+                <div class="lab-study-cell-title"><a href="#" data-jump-lab-thread="${esc(s.thread_id)}" style="color:inherit;text-decoration:none">${esc(s.title)}</a>${staleBadge}${contrBadge}</div>
+                <div class="lab-study-sub"><strong>仮説:</strong> ${esc(s.hypothesis || '-')}</div>
+                <div class="lab-study-sub"><strong>検証:</strong> ${esc(s.verification_method || '-')}</div>
+                ${s.result_measured ? `<div class="lab-study-sub"><strong>結果:</strong> ${esc(s.result_measured)}</div>` : ''}
+                ${miss}
+              </td>
+              <td class="mono-sm">${esc(s.profit_distance_steps)}手<div class="mono-muted">T${esc(s.theme_rank)}</div></td>
+              <td><div>${esc(s.owner_name || s.owner_agent_id)}</div><div class="mono-muted">${fmtDateTime(s.due_at)}</div></td>
+              <td>
+                <span class="pill-tag ${s.status === 'concluded' ? 'ok' : s.status === 'failed' ? 'danger' : 'warn'}">${esc(s.status_label)}</span>
+                <div class="mono-muted" style="margin-top:4px">${Number(s.tokens_consumed || 0).toLocaleString()}/${Number(s.token_budget || 6000).toLocaleString()} tok</div>
+                ${s.budget_mode === 'summary_only' ? '<div class="lab-missing-tag">要約モード</div>' : ''}
+              </td>
+            </tr>`;
+          })
+          .join('');
+
+  const deprio = data.deprioritized_studies || [];
+  $('labDeprioSummary').textContent = `優先度低下・利益遠の研究 (${deprio.length}件)`;
+  $('labDeprioritizedList').innerHTML =
+    deprio.length === 0
+      ? '<div class="mono-muted">なし</div>'
+      : deprio
+          .map(
+            (s) => `<div class="list-row lab-deprioritized-row" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+              <div>
+                <strong><a href="#" data-jump-lab-thread="${esc(s.thread_id)}" style="color:inherit">${esc(s.study_code)} ${esc(s.title)}</a></strong>
+                <div class="mono-muted">理由: ${esc((s.deprioritize_reasons || []).join(' / '))} · 優先 ${esc(s.priority_score)} · 距離 ${esc(s.profit_distance_steps)}手</div>
+              </div>
+              <span class="lab-badge warn">低優先</span>
+            </div>`
+          )
+          .join('');
+
+  await loadLabFailures($('labFailSearchInput')?.value?.trim() || '');
+
+  const contrs = data.contradictions || [];
+  $('labContrCountBadge').textContent = `${contrs.length}件`;
+  $('labContradictionsList').innerHTML =
+    contrs.length === 0
+      ? '<div class="mono-muted">未解決の矛盾なし</div>'
+      : contrs
+          .map(
+            (c) => `<div class="list-row">
+              <div><span class="pill-tag ${c.severity === 'high' ? 'danger' : 'warn'}">${esc(c.kind)}</span> <strong>${esc(c.study_code)}</strong> <button type="button" class="text-btn" data-jump-lab-thread="${esc(c.thread_id)}">開く</button></div>
+              <div class="lab-study-sub">${esc(c.summary)}</div>
+            </div>`
+          )
+          .join('');
+
+  $('labLeaderboardTbody').innerHTML = (data.leaderboard || [])
+    .map(
+      (l) => `<tr>
+        <td><strong>${esc(l.name)}</strong></td>
+        <td class="mono-sm">${esc(l.studies_count)}</td>
+        <td class="mono-sm">${esc(l.today_quota_remaining)}/3</td>
+        <td class="mono-sm">${esc(l.avg_density)}</td>
+        <td class="mono-sm">${esc(l.verified_evidence_pct)}%</td>
+        <td class="mono-sm">${l.prediction_hit_rate_pct !== null ? `${esc(l.prediction_hit_rate_pct)}%` : '-'}</td>
+        <td class="mono-sm">${esc(l.concluded_count)}</td>
+        <td class="mono-muted">${Number(l.tokens_used || 0).toLocaleString()}</td>
+      </tr>`
+    )
+    .join('');
+}
 
 async function loadLedgerView() {
   const q = $('ledgerSearchInput').value.trim();
@@ -1214,6 +1421,7 @@ function bindEvents() {
       state.view = v;
       $(`view-${v}`).classList.add('active');
       $('opsDrawer').classList.add('hidden');
+      if (v === 'lab') await loadLabView();
       if (v === 'ledger') await loadLedgerView();
       if (v === 'argmap') await loadArgMapView();
       if (v === 'trust') await loadTrustView();
@@ -1339,7 +1547,7 @@ function bindEvents() {
   $('editRulesBtn')?.addEventListener('click', () => {
     const m = state.threadData?.meeting;
     if (!m) { toast('会合なし', 'warn'); return; }
-    openModal('ルール変更', `<form id="rlF" class="form-stack"><label>1コメント上限(字)<input id="rlChars" type="number" min="50" max="2000" value="${esc(getCurrentMaxChars())}" required /></label><label>最低レス数<input id="rlMin" type="number" min="0" max="1000" value="${esc(m.min_comments_required ?? 100)}" required /></label><label style="flex-direction:row;align-items:center;gap:6px"><input id="rlReqC" type="checkbox" ${Number(m.require_conclusion ?? 1) === 1 ? 'checked' : ''} /> 結論必須</label><label>理由<input id="rlReason" placeholder="例: 100→450緩和" /></label><button type="submit" class="primary-btn">変更・全員通知</button></form>`);
+    openModal('ルール変更', `<form id="rlF" class="form-stack"><label>1コメント上限(字)<input id="rlChars" type="number" min="50" max="2000" value="${esc(getCurrentMaxChars())}" required /></label><label>最低レス数<input id="rlMin" type="number" min="0" max="3000" value="${esc(m.min_comments_required ?? 3000)}" required /></label><label style="flex-direction:row;align-items:center;gap:6px"><input id="rlReqC" type="checkbox" ${Number(m.require_conclusion ?? 1) === 1 ? 'checked' : ''} /> 結論必須</label><label>理由<input id="rlReason" placeholder="例: 450→600" /></label><button type="submit" class="primary-btn">変更・全員通知</button></form>`);
     $('rlF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1572,7 +1780,7 @@ function bindEvents() {
       if ($('frameSampleSizeInput')) $('frameSampleSizeInput').value = '';
       if ($('frameSourceRefInput')) $('frameSourceRefInput').value = '';
       $('predMetricInput').value = ''; $('predValueInput').value = '';
-      state.pendingAttachment = null; state.activeExceptionId = null; state.activeExceptionChars = 450;
+      state.pendingAttachment = null; state.activeExceptionId = null; state.activeExceptionChars = 600;
       $('pendingAttachmentChip').classList.add('hidden'); $('activeExceptionDisplay').textContent = '';
       updateCharCounter();
       toast(`>>${res.post.post_number}${res.auto_pinned ? ' (結論ピン留め＆タスク化)' : ''}${res.idempotent_replay ? ' (重複抑止)' : ''}`, 'ok');
@@ -1697,7 +1905,7 @@ function bindEvents() {
     if (!link) return;
     const t = state.posts.find((p) => p.post_number === Number(link.dataset.anchor));
     if (!t) return;
-    popup.innerHTML = `<div class="mono-sm" style="color:var(--green)">&gt;&gt;${t.post_number} ${esc(t.author_name)}</div><div style="margin-top:3px">${esc(t.body)}</div>`;
+    popup.innerHTML = `<div class="mono-sm" style="color:var(--green)">&gt;&gt;${t.post_number} ${esc(t.formatted_author || t.author_name)}</div><div style="margin-top:3px">${esc(t.body)}</div>`;
     popup.classList.remove('hidden');
     const r = link.getBoundingClientRect();
     popup.style.left = `${Math.min(window.innerWidth - 430, Math.max(12, r.left))}px`;
@@ -1712,7 +1920,7 @@ function bindEvents() {
   });
 
   $('createSubthreadBtn').addEventListener('click', () => {
-    openModal('サブスレッド作成', `<form id="subF" class="form-stack"><label>議題<input id="subT" required /></label><label>&gt;&gt;1 (450字以内)<textarea id="subB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('サブスレッド作成', `<form id="subF" class="form-stack"><label>議題<input id="subT" required /></label><label>&gt;&gt;1 (600字以内)<textarea id="subB" rows="3" maxlength="600" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('subF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1746,8 +1954,8 @@ function bindEvents() {
         <label>閉会締切(分/任意)<input id="omCD" type="number" min="1" max="1440" placeholder="任意" /></label>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-        <label>最低レス(0=なし)<input id="omMin" type="number" min="0" max="1000" value="100" required /></label>
-        <label>文字上限<input id="omChars" type="number" min="50" max="2000" value="450" required /></label>
+        <label>最低レス(0=なし)<input id="omMin" type="number" min="0" max="3000" value="3000" required /></label>
+        <label>文字上限<input id="omChars" type="number" min="50" max="2000" value="600" required /></label>
         <label>予算上限(tok)<input id="omTokBudget" type="number" min="100" placeholder="任意" /></label>
       </div>
       <div>
@@ -1787,7 +1995,7 @@ function bindEvents() {
             close_deadline_minutes: cdVal ? Number(cdVal) : undefined,
             min_comments_required: Number($('omMin').value),
             require_conclusion: $('omReqC').checked,
-            max_post_chars: Number($('omChars').value || 450),
+            max_post_chars: Number($('omChars').value || 600),
             token_budget: tbVal ? Number(tbVal) : undefined,
             invited_agent_ids: invitedIds,
             declaration_note: $('omN').value.trim(),
@@ -1821,7 +2029,7 @@ function bindEvents() {
   });
 
   $('newThreadModalBtn').addEventListener('click', () => {
-    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1<textarea id="ntB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1<textarea id="ntB" rows="3" maxlength="600" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('ntF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1972,6 +2180,68 @@ function bindEvents() {
     } catch (err) {
       $('mcpTestOutput').textContent = `HTTP ${err.status} (${err.code})\n${attacker.display_name} -> ${victim.display_name}\n${err.message}`;
       toast(err.code, 'ok');
+    }
+  });
+  $('toggleArchivedBtn')?.addEventListener('click', async () => {
+    state.showArchived = !state.showArchived;
+    await loadBoardThreads(state.currentBoardId, false);
+  });
+  $('refreshLabBtn')?.addEventListener('click', loadLabView);
+  $('labStatusFilter')?.addEventListener('change', async (e) => { state.labStatusFilter = e.target.value; await loadLabView(); });
+  $('labClearThemeBtn')?.addEventListener('click', async () => { state.labThemeFilter = ''; await loadLabView(); });
+  $('labFailSearchBtn')?.addEventListener('click', async () => { await loadLabFailures($('labFailSearchInput').value.trim()); });
+  $('labFailSearchInput')?.addEventListener('keydown', async (e) => { if (e.key === 'Enter') { e.preventDefault(); await loadLabFailures($('labFailSearchInput').value.trim()); } });
+  $('labSweepBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await apiFetch('/api/lab/sweep', { method: 'POST', json: {} });
+      toast(`検査完了: 放置${r.stalled_detected} / 超過${r.overdue_detected} / 通知${r.wakes_sent}`, 'ok');
+      await loadLabView();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('labViewReportBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await apiFetch('/api/lab/report?refresh=1');
+      openModal('研究室 自動レポート', `<pre class="code-pre" style="max-height:65vh;overflow:auto">${esc(r.markdown || '')}</pre>`);
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  document.body.addEventListener('click', async (e) => {
+    const jLab = e.target.closest('[data-jump-lab-thread]');
+    if (jLab) {
+      e.preventDefault();
+      e.stopPropagation();
+      const tid = jLab.dataset.jumpLabThread;
+      $('tab-bbs').click();
+      await loadBoardThreads('lab', false);
+      await loadThread(tid);
+      return;
+    }
+
+    const thCard = e.target.closest('[data-lab-theme]');
+    if (thCard && !e.target.closest('button')) {
+      const tid = thCard.dataset.labTheme;
+      state.labThemeFilter = state.labThemeFilter === tid ? '' : tid;
+      await loadLabView();
+      return;
+    }
+
+    const promoBtn = e.target.closest('[data-lab-promote]');
+    if (promoBtn) {
+      try {
+        const res = await apiFetch(`/api/lab/promotions/${encodeURIComponent(promoBtn.dataset.labPromote)}/promote`, { method: 'POST', json: { target_board_id: 'strategy' } });
+        toast(`会合へ持ち上げ完了 (${res.invited_agents?.length || 0}名招集)`, 'ok');
+        await loadLabView();
+      } catch (err) { toast(err.message, 'error'); }
+      return;
+    }
+
+    const dismissBtn = e.target.closest('[data-lab-dismiss]');
+    if (dismissBtn) {
+      try {
+        await apiFetch(`/api/lab/promotions/${encodeURIComponent(dismissBtn.dataset.labDismiss)}/dismiss`, { method: 'POST', json: {} });
+        toast('見送り済', 'info');
+        await loadLabView();
+      } catch (err) { toast(err.message, 'error'); }
     }
   });
 }

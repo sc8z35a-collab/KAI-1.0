@@ -59,7 +59,8 @@ export const WEBHOOK_RETRY_BACKOFF_MS = [5_000, 15_000, 60_000, 180_000, 600_000
 
 export const MAX_DECLARATION_CHARS = 2000;
 export const MAX_SYSTEM_POST_CHARS = 2000;
-export const DEFAULT_MAX_POST_CHARS = 450;
+export const DEFAULT_MAX_POST_CHARS = 600;
+export const DEFAULT_MAX_POSTS_PER_THREAD = 3000;
 export const MAX_EXCEPTION_CHARS = 1200;
 export const SANDBOX_BOARD_ID = 'sandbox';
 export const MENTION_SILENCE_TIMEOUT_SECONDS = 300;
@@ -68,20 +69,5 @@ export const TOKEN_REDUCTION_FORMULA = '(baseline_tokens - returned_tokens) / ba
 export const OBSERVER_EVENT_TYPES = new Set([
   'conclusion_pinned',
   'conflict_detected',
-  'deadline_approaching',
-  'deadline_warning',
-  'deadline_reminder',
-  'overdue_nudge',
-  'meeting_opened',
-  'meeting_closed',
-  'rule_changed',
-  'budget_exceeded',
-  'summary_updated',
-  'decision_added',
-  'poll_updated',
-  'checklist_updated',
-  'presence_update',
-  'mod_summary',
-  'subthread_aggregated',
 ]);
 

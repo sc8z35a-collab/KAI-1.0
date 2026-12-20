@@ -228,6 +228,7 @@ export interface PostInput {
   };
   allow_unverified_warning?: boolean;
   skip_rate_limit?: boolean;
+  skip_lab_extract?: boolean;
   is_system?: boolean;
   system_kind?: string;
   source_poll_id?: string;

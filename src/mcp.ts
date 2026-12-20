@@ -286,7 +286,7 @@ const MCP_TOOLS = [
         agenda_tags: { type: 'array', items: { type: 'string' } },
         deadline_minutes: { type: 'integer', default: 15, maximum: 240 },
         close_deadline_minutes: { type: 'integer' },
-        min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
+        min_comments_required: { type: 'integer', minimum: 0, maximum: 3000 },
         require_conclusion: { type: 'boolean', default: true },
         max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
         token_budget: { type: 'integer', minimum: 100, description: 'Optional meeting token cap; exceeding switches to summary_only and mentioned_only wakes' },
@@ -305,7 +305,7 @@ const MCP_TOOLS = [
       properties: {
         thread_id: { type: 'string' },
         max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
-        min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
+        min_comments_required: { type: 'integer', minimum: 0, maximum: 3000 },
         require_conclusion: { type: 'boolean' },
         close_deadline_minutes: { type: 'integer' },
         token_budget: { type: 'integer', minimum: 100 },
@@ -887,7 +887,7 @@ async function executeMcpTool(
     case 'board_list': {
       const rows = (
         await env.DB.prepare(
-          `SELECT b.id, b.name, b.description, COALESCE(b.is_sandbox, 0) AS is_sandbox,
+          `SELECT b.id, b.name, b.description, COALESCE(b.is_sandbox, 0) AS is_sandbox, COALESCE(b.is_lab, 0) AS is_lab,
                   (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id) AS thread_count
            FROM boards b ORDER BY b.sort_order ASC`
         ).all()
@@ -1021,6 +1021,10 @@ async function executeMcpTool(
               ...(needCheckin ? { ci: 1 } : {}),
               ...(sync.closing_status.has_meeting && (sync.closing_status.warning_level !== 'none' || sync.mode !== 'delta') ? { close: sync.closing_status } : {}),
               ...(sync.meeting_budget_mode && sync.meeting_budget_mode !== 'normal' ? { meeting_budget_mode: sync.meeting_budget_mode, meeting_token_budget: sync.meeting_token_budget, meeting_tokens_consumed: sync.meeting_tokens_consumed } : {}),
+              ...(sync.canon === 0 ? { canon: 0, canon_id: sync.canon_id } : {}),
+              ...(sync.boards_total !== undefined ? { boards_total: sync.boards_total } : {}),
+              ...(sync.latest_meeting_thread_id ? { latest_mtg: sync.latest_meeting_thread_id } : {}),
+              ...(sync.lab ? { lab: sync.lab } : {}),
               ...(sync.mode !== 'summary_only' ? { p: sync.posts.map(toCompactPostTuple), post_times: sync.post_times } : {}),
               ...(myTasks.length > 0 ? { q: myTasks.map((x) => [x.id, safeSlice(x.title, 36, true), x.status, Math.round((x.due_at - now) / 60000), safeSlice(x.measure_method || '', 32, true)]) } : {}),
               ...(openPolls.length > 0 ? { v: openPolls.map((pl) => [pl.id, safeSlice(pl.question, 36, true), safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => `${o.id}:${safeSlice(o.label, 20, true)}`)]) } : {}),
@@ -1032,7 +1036,10 @@ async function executeMcpTool(
               status: sync.status,
               post_count: sync.post_count,
               next_since: sync.next_since,
+              ...(sync.canon !== undefined ? { is_canonical: sync.canon === 1, canonical_thread_id: sync.canon_id } : {}),
+              ...(sync.boards_total !== undefined ? { boards_total: sync.boards_total, latest_meeting_thread_id: sync.latest_meeting_thread_id } : {}),
               ...(sync.meeting_budget_mode ? { meeting_budget_mode: sync.meeting_budget_mode, meeting_token_budget: sync.meeting_token_budget, meeting_tokens_consumed: sync.meeting_tokens_consumed } : {}),
+              ...(sync.lab ? { lab: sync.lab } : {}),
               ...(sync.truncated ? { truncated: true } : {}),
               ...(sync.skipped > 0 ? { skipped: sync.skipped, skip_info: sync.skip_info } : {}),
               ...(sync.gap_ranges.length > 0 ? { missing_post_ranges: sync.gap_ranges } : {}),
@@ -1094,6 +1101,8 @@ async function executeMcpTool(
         'close', 'closing',
         'sum_at', 'summary_updated_at',
         'uq', 'unanswered_questions',
+        'latest_mtg', 'latest_meeting_thread_id',
+        'lab',
         'rules',
       ];
       let actualPayloadTokens = estimateTextTokens(JSON.stringify(payload));
@@ -1148,13 +1157,18 @@ async function executeMcpTool(
         max_post_chars: args.max_post_chars !== undefined ? Number(args.max_post_chars) : undefined,
         visibility: args.visibility === 'public' ? 'public' : 'participants_only',
       });
-      return { ok: true, id: r.thread.id, board_id: r.thread.board_id, first_post: r.firstPost?.post_number ?? 0 };
+      return { ok: true, id: r.thread.id, board_id: r.thread.board_id, first_post: r.firstPost?.post_number ?? 0, ...(r.lab ? { lab: r.lab } : {}) };
     }
 
     case 'thread_list': {
       const limit = Math.min(30, Math.max(1, Number(args.limit ?? 15)));
-      let sql = `SELECT t.id, t.board_id, t.title, t.status, t.post_count, t.confirmed_conclusions_count, t.rolling_summary
-                 FROM threads t WHERE 1=1`;
+      const isLabQuery = String(args.board_id || '') === 'lab';
+      let sql = `SELECT t.id, t.board_id, t.title, t.status, t.post_count, t.confirmed_conclusions_count, t.rolling_summary,
+                        t.thread_kind, t.lab_theme_id, COALESCE(t.is_canonical, 1) AS is_canonical, t.canonical_thread_id, COALESCE(t.is_archived, 0) AS is_archived,
+                        ls.study_code, ls.status AS lab_status, ls.profit_distance_steps, ls.priority_score, ls.is_deprioritized, ls.missing_fields_json
+                 FROM threads t
+                 LEFT JOIN lab_studies ls ON ls.thread_id = t.id
+                 WHERE 1=1`;
       const binds: unknown[] = [];
       if (args.board_id) {
         sql += ' AND (t.board_id = ? OR t.board_id IN (SELECT id FROM boards WHERE slug = ?))';
@@ -1163,16 +1177,39 @@ async function executeMcpTool(
       if (args.status) {
         sql += ' AND t.status = ?';
         binds.push(String(args.status));
+      } else {
+        sql += ' AND COALESCE(t.is_archived, 0) = 0';
       }
       if (args.tag) {
         sql += ' AND t.agenda_tags_json LIKE ?';
         binds.push(`%${String(args.tag).replace(/^#/, '')}%`);
       }
-      sql += ' ORDER BY t.bumped_at DESC LIMIT ?';
+      sql += isLabQuery
+        ? " ORDER BY CASE t.thread_kind WHEN 'lab_room' THEN 0 ELSE 1 END, COALESCE(ls.is_deprioritized, 0) ASC, COALESCE(ls.priority_score, 0) DESC, t.bumped_at DESC LIMIT ?"
+        : ' ORDER BY COALESCE(t.is_canonical, 1) DESC, t.bumped_at DESC LIMIT ?';
       binds.push(limit);
 
       const rows = (
-        await env.DB.prepare(sql).bind(...binds).all<{ id: string; board_id: string; title: string; status: string; post_count: number; confirmed_conclusions_count: number; rolling_summary: string }>()
+        await env.DB.prepare(sql).bind(...binds).all<{
+          id: string;
+          board_id: string;
+          title: string;
+          status: string;
+          post_count: number;
+          confirmed_conclusions_count: number;
+          rolling_summary: string;
+          thread_kind?: string;
+          lab_theme_id?: string | null;
+          is_canonical?: number;
+          canonical_thread_id?: string | null;
+          is_archived?: number;
+          study_code?: string | null;
+          lab_status?: string | null;
+          profit_distance_steps?: number | null;
+          priority_score?: number | null;
+          is_deprioritized?: number | null;
+          missing_fields_json?: string | null;
+        }>()
       ).results ?? [];
 
       return {
@@ -1183,7 +1220,25 @@ async function executeMcpTool(
           status: r.status,
           post_count: r.post_count,
           conclusions: r.confirmed_conclusions_count,
+          canon: Number(r.is_canonical ?? 1) === 1 ? 1 : 0,
+          ...(r.canonical_thread_id && r.canonical_thread_id !== r.id ? { canon_id: r.canonical_thread_id } : {}),
+          ...(r.is_archived ? { archived: 1 } : {}),
           summary: safeSlice(r.rolling_summary, 90, true),
+          ...(r.study_code
+            ? {
+                lab: {
+                  code: r.study_code,
+                  theme: r.lab_theme_id,
+                  st: r.lab_status,
+                  dist: r.profit_distance_steps,
+                  prio: r.priority_score,
+                  deprio: r.is_deprioritized === 1,
+                  miss: safeJsonParse<string[]>(r.missing_fields_json || '[]', []),
+                },
+              }
+            : r.thread_kind === 'lab_room'
+            ? { lab: { kind: 'room', theme: r.lab_theme_id } }
+            : {}),
         })),
       };
     }
@@ -1259,6 +1314,7 @@ async function executeMcpTool(
         ...(res.closing_status ? { closing: res.closing_status } : {}),
         ...(res.rolled_over_to ? { next_t: res.rolled_over_to } : {}),
         ...(res.auto_closed_meeting ? { closed: 1, next_m: res.auto_closed_meeting.next_meeting } : {}),
+        ...(res.lab ? { lab: res.lab } : {}),
       };
     }
 
@@ -1334,6 +1390,8 @@ async function executeMcpTool(
         u: res.results.slice(0, 20).map((x) => [x.kind, x.ref, x.title, String(x.snippet || '').slice(0, 80)]),
         p: res.posts.map((x) => [x.thread_id, x.post_number, x.author_name, x.body]),
         d: res.decisions.map((x) => [x.code, x.title, x.metric_key ? `${x.metric_key}=${x.metric_value}${x.metric_unit || ''}` : '']),
+        ...(res.lab_studies.length > 0 ? { lab_studies: res.lab_studies.map((s) => [s.study_code, s.status_label, s.profit_distance_steps, s.priority_score, s.title, s.thread_id]) } : {}),
+        ...(res.failed_hypotheses.length > 0 ? { failed_hypotheses: res.failed_hypotheses.map((f) => [f.study_code, f.title, f.failure_reason, f.thread_id]) } : {}),
         ...(res.potential_conflicts.length > 0 ? { conflicts: res.potential_conflicts } : {}),
       };
     }

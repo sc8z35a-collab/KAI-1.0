@@ -147,17 +147,31 @@ export function buildTokenProof(
   };
 }
 
-/** Format participant name with role label: e.g. "B（累計最多）" (Item 5) */
+/** Canonical normalized title for detecting duplicate thread titles on the same board */
+export function normalizeThreadTitle(title: string): string {
+  return String(title || '')
+    .normalize('NFKC')
+    .replace(/\s*【Part\s*\d+】\s*$/i, '')
+    .replace(/\s*#\d+\s*$/, '')
+    .replace(/[\s\u3000【】\[\]()（）「」『』・_\-:|：｜]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+/** Format fixed participant name with short/role label: e.g. "[B] Agent-02（検証）" */
 export function formatAgentDisplay(
   displayName: string | null | undefined,
   roleLabel: string | null | undefined,
-  agentId?: string | null
+  agentId?: string | null,
+  shortLabel?: string | null
 ): string {
   const cleanName = displayName && !displayName.startsWith('__unnamed__:') ? displayName.trim() : '';
-  const base = cleanName || (agentId ? `未命名 (${agentId.slice(-4)})` : '名無し');
+  const base = cleanName || (agentId ? `未命名(${agentId.slice(-4)})` : '名無し');
+  const short = (shortLabel || '').trim();
   const role = (roleLabel || '').trim();
-  if (!role || base.includes(`（${role}）`) || base.includes(`(${role})`)) return base;
-  return `${base}（${role}）`;
+  const prefixed = short && !base.startsWith(`[${short}]`) ? `[${short}] ${base}` : base;
+  if (!role || prefixed.includes(`（${role}）`) || prefixed.includes(`(${role})`)) return prefixed;
+  return `${prefixed}（${role}）`;
 }
 
 /** Daily deterministic 2ch-style 8-char ID */

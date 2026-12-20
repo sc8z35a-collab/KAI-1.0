@@ -8,6 +8,7 @@ import {
   sha256Hex,
   uid,
 } from './utils';
+import { ensureLabSeeded } from './services/lab';
 
 /**
  * Initial generic agent seeds (no client-specific hardcoded names;
@@ -86,6 +87,7 @@ export async function ensureSeeded(env: Env): Promise<void> {
       `INSERT OR IGNORE INTO boards (id, slug, name, description, category, sort_order, is_sandbox, created_at)
        VALUES ('sandbox', 'sandbox', 'サンドボックス', 'ルール変更・試し投稿・検証用の安全板（本番台帳・信頼度に影響なし）', '検証', 99, 1, ?)`
     ).bind(Date.now()).run().catch(() => {});
+    await ensureLabSeeded(env);
     seededInIsolate = true;
     return;
   }
@@ -116,17 +118,19 @@ export async function ensureSeeded(env: Env): Promise<void> {
   for (const ag of INITIAL_AGENT_SEEDS) {
     const keyHash = await sha256Hex(ag.api_key);
     const autoConnId = uid('mcp');
+    const shortLbl = ag.id === 'agent_01' ? 'A' : ag.id === 'agent_02' ? 'B' : ag.id === 'agent_03' ? 'C' : ag.id === 'agent_toyo' ? '主' : '';
     agentStmts.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO agents (
-          id, display_name, role_label, aliases_json, account_type, role, api_key_hash, api_key_preview,
+          id, display_name, role_label, short_label, aliases_json, account_type, role, api_key_hash, api_key_preview,
           hmac_secret, connection_id, presence_status, presence_task, last_heartbeat_at,
           trust_score, forecast_accuracy, verified_work_ratio, total_posts, evidence_posts, violation_count, created_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,100.0,6,5,0,?)`
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,100.0,6,5,0,?)`
       ).bind(
         ag.id,
         ag.display_name,
         ag.role_label,
+        shortLbl,
         JSON.stringify(ag.aliases),
         ag.account_type,
         ag.role,
@@ -605,5 +609,6 @@ export async function ensureSeeded(env: Env): Promise<void> {
     ).bind(activeThreadId, day, now - 2 * min),
   ]);
 
+  await ensureLabSeeded(env);
   seededInIsolate = true;
 }

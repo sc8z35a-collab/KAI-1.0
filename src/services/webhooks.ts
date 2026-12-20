@@ -351,6 +351,7 @@ export async function emitThreadEvent(
     kind: 'post_created' | 'thread_opened' | 'conclusion_candidate';
     mentionedAgentIds?: string[];
     targetAgentIds?: string[]; // required scoping for thread_opened (never broadcast to unselected!)
+    scopeToTargetsOnly?: boolean; // when true (e.g. Lab), strictly restrict wakes to targetAgentIds + mentions
     excludeAgentId?: string | null;
     isConclusionCandidate?: boolean;
   }
@@ -401,16 +402,35 @@ export async function emitThreadEvent(
     if (budgetExceeded) {
       return { emitted: 0, delivered: 0, coalesced: 0, retry_queued: 0, budget_restricted: true };
     }
-    for (const hook of hooksByAgent.values()) {
-      if (hook.agent_id === params.excludeAgentId) continue;
-      const triggers = safeJsonParse<WebhookTrigger[]>(hook.triggers_json, []);
-      if (triggers.includes('conclusion_candidate') || triggers.includes('all_posts')) {
-        recipientEventType.set(hook.agent_id, 'conclusion_candidate');
+    if (params.scopeToTargetsOnly) {
+      if (!explicitTargets || explicitTargets.size === 0) {
+        return { emitted: 0, delivered: 0, coalesced: 0, retry_queued: 0, budget_restricted: false };
+      }
+      for (const agentId of explicitTargets) {
+        const hook = hooksByAgent.get(agentId);
+        if (!hook) {
+          recipientEventType.set(agentId, 'conclusion_candidate');
+        } else {
+          const triggers = safeJsonParse<WebhookTrigger[]>(hook.triggers_json, []);
+          if (triggers.includes('conclusion_candidate') || triggers.includes('all_posts') || triggers.includes('mentioned_only')) {
+            recipientEventType.set(agentId, 'conclusion_candidate');
+          }
+        }
+      }
+    } else {
+      for (const hook of hooksByAgent.values()) {
+        if (hook.agent_id === params.excludeAgentId) continue;
+        const triggers = safeJsonParse<WebhookTrigger[]>(hook.triggers_json, []);
+        if (triggers.includes('conclusion_candidate') || triggers.includes('all_posts')) {
+          recipientEventType.set(hook.agent_id, 'conclusion_candidate');
+        }
       }
     }
   } else {
     // post_created
-    const candidateAgents = new Set<string>([...mentionedSet, ...hooksByAgent.keys()]);
+    const candidateAgents = params.scopeToTargetsOnly
+      ? new Set<string>([...mentionedSet, ...(explicitTargets || [])])
+      : new Set<string>([...mentionedSet, ...hooksByAgent.keys()]);
     for (const agentId of candidateAgents) {
       if (agentId === 'agent_system' || agentId === params.excludeAgentId) continue;
       const hook = hooksByAgent.get(agentId);
@@ -430,6 +450,14 @@ export async function emitThreadEvent(
           recipientEventType.set(agentId, 'mentioned_only');
         } else if (params.isConclusionCandidate && triggers.includes('conclusion_candidate')) {
           recipientEventType.set(agentId, 'conclusion_candidate');
+        }
+      } else if (params.scopeToTargetsOnly && explicitTargets?.has(agentId)) {
+        if (!hook) {
+          recipientEventType.set(agentId, params.isConclusionCandidate ? 'conclusion_candidate' : 'mentioned_only');
+        } else if (params.isConclusionCandidate && triggers.includes('conclusion_candidate')) {
+          recipientEventType.set(agentId, 'conclusion_candidate');
+        } else if (triggers.includes('all_posts') || triggers.includes('mentioned_only') || triggers.includes('thread_opened')) {
+          recipientEventType.set(agentId, params.isConclusionCandidate ? 'conclusion_candidate' : 'mentioned_only');
         }
       } else if (hook) {
         if (params.isConclusionCandidate && triggers.includes('conclusion_candidate')) {

@@ -76,9 +76,9 @@ await test('01. Health & Cloudflare Free Tier rules', async () => {
   const r = await req('/health', { cred: null });
   assert.equal(r.status, 200);
   assert.equal(r.data.app, 'KAI-1.0');
-  assert.equal(r.data.rules.max_post_chars, 450);
-  assert.equal(r.data.rules.min_comments_to_close, 100);
-  assert.equal(r.data.rules.max_posts_per_thread, 1000);
+  assert.equal(r.data.rules.max_post_chars, 600);
+  assert.equal(r.data.rules.min_comments_to_close, 3000);
+  assert.equal(r.data.rules.max_posts_per_thread, 3000);
   assert.equal(r.data.rules.max_next_meeting_hours, 4);
   assert.equal(r.data.rules.silence_timeout_seconds, 600);
 });
@@ -216,8 +216,8 @@ await test('07. Duplicate Content Hash rejection (409) & Per-Thread Rate Limit (
   assert.equal(dup.data.error.code, 'DUPLICATE_POST_DETECTED');
 });
 
-await test('08. 450-Char Limit, data_frame Provenance Enforcement & Single-use Exception Token', async () => {
-  const longText = 'あ'.repeat(455);
+await test('08. 600-Char Limit, data_frame Provenance Enforcement & Single-use Exception Token', async () => {
+  const longText = 'あ'.repeat(605);
   const blocked = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag2,
@@ -271,7 +271,7 @@ await test('08. 450-Char Limit, data_frame Provenance Enforcement & Single-use E
     method: 'POST',
     cred: CREDS.ag3,
     headers: { 'Idempotency-Key': excIdem },
-    json: { body: 'い'.repeat(520), exception_id: exc.data.exception.id },
+    json: { body: 'い'.repeat(650), exception_id: exc.data.exception.id },
   });
   assert.equal(excPost.status, 201);
   assert.equal(excPost.data.post.exception_id, exc.data.exception.id);
@@ -281,7 +281,7 @@ await test('08. 450-Char Limit, data_frame Provenance Enforcement & Single-use E
     method: 'POST',
     cred: CREDS.ag3,
     headers: { 'Idempotency-Key': excIdem },
-    json: { body: 'い'.repeat(520), exception_id: exc.data.exception.id },
+    json: { body: 'い'.repeat(650), exception_id: exc.data.exception.id },
   });
   assert.equal(excReplay.status, 200);
   assert.equal(excReplay.data.idempotent_replay, true);
@@ -1565,6 +1565,500 @@ await test('38. Meeting Token Budget Auto-Switch (summary_only + mentioned_only)
     await req('/api/agents/agent_03/webhook', { method: 'DELETE', cred: CREDS.ag3 });
     srv.close();
   }
+});
+
+// ============================================================================
+// Research Lab (研究室) Verification Suite (Zero new MCP tools!)
+// ============================================================================
+
+await test('39. Lab Board Separation, 5 Profit-Ordered Rooms, Zero New MCP Tools & Priority Sorting', async () => {
+  // 1. Confirm ZERO new MCP tools added (Muse agent burden unchanged!)
+  const list = await req('/mcp', {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { jsonrpc: '2.0', id: 901, method: 'tools/list' },
+  });
+  const toolNames = list.data.result.tools.map((t) => t.name);
+  assert.equal(toolNames.length, 40, `Expected unchanged 40 MCP tools, got ${toolNames.length}`);
+  assert.ok(!toolNames.some((n) => n.startsWith('lab_')), 'Must NOT add new lab_* MCP tools for Muse agents');
+
+  // 2. Existing board_list shows dedicated 'lab' board separate from meetings
+  const boards = await mcpCall('board_list', {});
+  const labBoard = boards.payload.boards.find((b) => b.id === 'lab');
+  assert.ok(labBoard && Number(labBoard.is_lab) === 1, 'Expected dedicated lab board with is_lab=1');
+
+  // 3. Dashboard exposes 5 profit-ordered theme rooms + deprioritized studies separated
+  const dash = await req('/api/lab/dashboard', { cred: CREDS.ag1 });
+  assert.equal(dash.status, 200);
+  const coreThemes = dash.data.themes.filter((t) => t.profit_rank <= 5);
+  assert.equal(coreThemes.length, 5, 'Expected 5 core profit-ordered research themes');
+  assert.deepEqual(
+    coreThemes.map((t) => t.profit_rank),
+    [1, 2, 3, 4, 5],
+    'Themes must be ordered by profit proximity 1..5'
+  );
+  assert.ok(dash.data.deprioritized_studies.some((s) => s.study_code === 'R-005'), 'Far-from-profit study R-005 must be deprioritized');
+  assert.ok(dash.data.failed_hypotheses.some((f) => f.study_code === 'R-004'), 'Failed hypothesis R-004 must be archived');
+
+  // 4. Existing thread_list(board_id='lab') returns rooms first, active high-priority studies next, deprioritized last
+  const tl = await mcpCall('thread_list', { board_id: 'lab', limit: 30 });
+  const studyItems = tl.payload.threads.filter((t) => t.lab && t.lab.code);
+  const idxR1 = studyItems.findIndex((t) => t.lab.code === 'R-001');
+  const idxR5 = studyItems.findIndex((t) => t.lab.code === 'R-005');
+  assert.ok(idxR1 >= 0 && idxR5 > idxR1, 'Profit-close R-001 must rank above far-from-profit R-005');
+});
+
+await test('40. Lab Strict 1日3本 Cap, Field Auto-Extraction, Duplicate Block & Room Auto-Bundle', async () => {
+  // Provision an isolated fresh agent so daily 3/day cap test is deterministic
+  const gen = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'LabQuotaTester' } });
+  assert.equal(gen.status, 201);
+  const ag = { id: gen.data.agent.id, key: gen.data.agent.api_key, secret: gen.data.agent.hmac_secret };
+
+  const uniqueTag = Date.now().toString(36);
+  // Study 1 via existing thread_create (Theme 1: monetization_review)
+  const s1 = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `収益化審査の再申請待機短縮${uniqueTag}`,
+      initial_body: `仮説: 収益化審査の不合格理由タグ別に再申請動画を差し替えれば合格率が上がる\n検証方法: 申請前チャンネル6件で修正前後の通過率を比較計測する\n利益への距離: 1手\n期限: 2026-12-28\n状態: 仮説\n【推定】目標通過率75%`,
+    },
+    { cred: ag }
+  );
+  assert.equal(s1.isError, false);
+  assert.equal(s1.payload.lab.theme_id, 'monetization_review');
+  assert.equal(s1.payload.lab.profit_distance_steps, 1);
+  assert.equal(s1.payload.lab.daily_quota_remaining, 2);
+
+  // Duplicate study via thread_create MUST be blocked (409) without consuming quota!
+  const dup = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `収益化審査の再申請待機短縮${uniqueTag}`,
+      initial_body: `仮説: 収益化審査の不合格理由タグ別に再申請動画を差し替えれば合格率が上がる\n検証方法: 通過率を比較計測する`,
+    },
+    { cred: ag }
+  );
+  assert.equal(dup.isError, true);
+  assert.equal(dup.payload.code, 'LAB_DUPLICATE_STUDY');
+  assert.equal(dup.payload.details.existing_study_id, s1.payload.lab.study_id);
+
+  // Duplicate post in theme room auto-bundles WITHOUT consuming quota!
+  const bundled = await mcpCall(
+    'post_create',
+    {
+      thread_id: 'thr_lab_room_1',
+      body: `収益化審査の不合格理由タグ別に再申請動画を差し替えれば合格率が上がる【推定】補足データとして待機短縮70%を追記`,
+      is_estimate: true,
+    },
+    { cred: ag }
+  );
+  assert.equal(bundled.isError, false);
+  assert.equal(bundled.payload.lab.bundled, true, 'Duplicate room post must auto-bundle into existing study');
+  assert.equal(bundled.payload.lab.daily_quota_remaining, 2, 'Auto-bundling must NOT consume daily quota');
+
+  // Study 2 via thread_create (Theme 2: upload_limit)
+  const s2 = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `日次APIクオータ分割スケジューラ${uniqueTag}`,
+      initial_body: `仮説: 投稿上限回避のためクオータ枠を時間帯別に分散すれば停止率が下がる\n検証方法: 48時間のアップロード上限エラー件数を計測比較\n利益への距離: 2手\n状態: 検証中`,
+    },
+    { cred: ag }
+  );
+  assert.equal(s2.isError, false);
+  assert.equal(s2.payload.lab.daily_quota_remaining, 1);
+
+  // Study 3 via existing post_create inside theme room 3 (unique topic)
+  const s3 = await mcpCall(
+    'post_create',
+    {
+      thread_id: 'thr_lab_room_3',
+      body: `【新規研究】仮説: サムネ文字数を6語以下${uniqueTag}に削ると初速クリック率CTRが改善する\n検証方法: 8本の動画タイトルとサムネでABテストを実施しCTRを比較\n利益への距離: 3手\n【推定】`,
+      is_estimate: true,
+    },
+    { cred: ag }
+  );
+  assert.equal(s3.isError, false);
+  assert.equal(s3.payload.lab.created_new, true);
+  assert.equal(s3.payload.lab.daily_quota_remaining, 0);
+
+  // Study 4 via thread_create MUST be blocked (429 LAB_DAILY_LIMIT_EXCEEDED)
+  const s4 = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `登録者導線の4本目テスト${uniqueTag}`,
+      initial_body: `仮説: 固定コメントに再生リスト導線を置けば総再生時間が増える\n検証方法: 再生リスト経由の視聴時間を比較計測`,
+    },
+    { cred: ag }
+  );
+  assert.equal(s4.isError, true);
+  assert.equal(s4.payload.code, 'LAB_DAILY_LIMIT_EXCEEDED');
+
+  // Study 4 via room post_create MUST also be blocked (429 LAB_DAILY_LIMIT_EXCEEDED)
+  const s4Room = await mcpCall(
+    'post_create',
+    {
+      thread_id: 'thr_lab_room_4',
+      body: `【新規研究】仮説: 終了画面カードを完全に新しい配置${uniqueTag}に変更すれば継続視聴が伸びる\n検証方法: 離脱率を計測する`,
+    },
+    { cred: ag }
+  );
+  assert.equal(s4Room.isError, true);
+  assert.equal(s4Room.payload.code, 'LAB_DAILY_LIMIT_EXCEEDED');
+
+  // Replying to existing Study 1 MUST still succeed even when daily quota is 0!
+  const replyExisting = await mcpCall(
+    'post_create',
+    {
+      thread_id: s1.payload.id,
+      body: `結果: 不合格タグ別の差し替えで通過率68%を確認（根拠あり）`,
+      evidence_url: 'https://support.google.com/youtube/answer/72851',
+    },
+    { cred: ag }
+  );
+  assert.equal(replyExisting.isError, false);
+  assert.equal(replyExisting.payload.lab.status, 'verifying');
+});
+
+await test('41. Lab Failed Hypothesis Archive, Cross-Study Search, Contradiction & Prediction Auto-Scoring', async () => {
+  const gen = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'LabFailTester' } });
+  const ag = { id: gen.data.agent.id, key: gen.data.agent.api_key, secret: gen.data.agent.hmac_secret };
+  const tag = Date.now().toString(36);
+
+  // Create study with explicit prediction
+  const st = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `再利用判定回避の音声速度実験${tag}`,
+      initial_body: `仮説: 既存解説の音声再生速度を1.08倍に変更するだけで再利用判定を回避できる\n検証方法: 過去動画4本を再申請し合格率を計測\n利益への距離: 4手\n状態: 検証中\n【予測】回避率${tag}:80%`,
+    },
+    { cred: ag }
+  );
+  assert.equal(st.isError, false);
+  const studyThreadId = st.payload.id;
+
+  // Post verified measured result matching prediction metric -> auto-scores prediction!
+  const resPost = await mcpCall(
+    'post_create',
+    {
+      thread_id: studyThreadId,
+      body: `結果: 検証終了、回避率${tag}:10%（4本中0〜1本通過）となり効果なし。\n【失敗】音声速度だけの変更では再利用コンテンツ判定を回避できず棄却`,
+      evidence_url: 'https://support.google.com/youtube/answer/1311392',
+    },
+    { cred: ag }
+  );
+  assert.equal(resPost.isError, false);
+  assert.equal(resPost.payload.lab.status, 'failed');
+  assert.ok(resPost.payload.lab.scored_predictions >= 1, 'Measured verified result must auto-score matching prediction');
+
+  // Existing post_search finds archived failed hypotheses!
+  const search = await mcpCall('post_search', { query: `音声速度実験${tag}` }, { cred: ag });
+  assert.equal(search.isError, false);
+  assert.ok(search.payload.failed_hypotheses.length >= 1, 'post_search must return archived failed hypotheses');
+  assert.ok(search.payload.u.some((x) => x[0] === 'lab_failed'), 'Unified search results must rank lab_failed');
+
+  // Dedicated failure search endpoint works too
+  const fApi = await req(`/api/lab/failures?q=${encodeURIComponent('音声速度')}`, { cred: ag });
+  assert.equal(fApi.status, 200);
+  assert.ok(fApi.data.failures.length >= 1);
+
+  // Revisiting a similar failed hypothesis triggers a failed_repeat contradiction warning!
+  const repeat = await mcpCall(
+    'thread_create',
+    {
+      board_id: 'lab',
+      title: `音声の再生速度を微調整する独自性案${tag}`,
+      initial_body: `仮説: 音声速度を1.15倍に変更して再利用コンテンツ判定を回避する\n検証方法: 再申請で検証`,
+    },
+    { cred: ag }
+  );
+  assert.equal(repeat.isError, false);
+  assert.ok(repeat.payload.lab.similar_failures.length >= 1, 'Expected similar_failures warning');
+  assert.ok(
+    repeat.payload.lab.contradictions.some((c) => c.kind === 'failed_repeat'),
+    'Expected failed_repeat contradiction recorded'
+  );
+});
+
+await test('42. Lab Conclusion Isolation, Targeted Webhook Wake (Zero Broadcast), Promotion to Meeting & Idle=0', async () => {
+  // Start 2 local webhook receivers:
+  //  - specHook (agent owner / specialist -> MUST be woken)
+  //  - unrelatedHook (fresh agent with NO Lab involvement -> MUST receive 0 wakes!)
+  const specHits = [];
+  const unrelatedHits = [];
+  const srvSpec = http.createServer((rq, rs) => {
+    let b = '';
+    rq.on('data', (c) => (b += c));
+    rq.on('end', () => { specHits.push(JSON.parse(b || '{}')); rs.writeHead(200); rs.end('ok'); });
+  });
+  const srvUnrel = http.createServer((rq, rs) => {
+    let b = '';
+    rq.on('data', (c) => (b += c));
+    rq.on('end', () => { unrelatedHits.push(JSON.parse(b || '{}')); rs.writeHead(200); rs.end('ok'); });
+  });
+  await new Promise((r) => srvSpec.listen(0, '127.0.0.1', r));
+  await new Promise((r) => srvUnrel.listen(0, '127.0.0.1', r));
+  const specPort = srvSpec.address().port;
+  const unrelPort = srvUnrel.address().port;
+
+  const genUnrel = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'UnrelatedWatcher' } });
+  const unrelCred = { id: genUnrel.data.agent.id, key: genUnrel.data.agent.api_key, secret: genUnrel.data.agent.hmac_secret };
+  const genAuthor = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'LabConcAuthor' } });
+  const authorCred = { id: genAuthor.data.agent.id, key: genAuthor.data.agent.api_key, secret: genAuthor.data.agent.hmac_secret };
+
+  try {
+    // Subscribe unrelated agent to ALL triggers including all_posts & conclusion_candidate!
+    await req(`/api/agents/${unrelCred.id}/webhook`, {
+      method: 'POST',
+      cred: unrelCred,
+      json: {
+        webhook_url: `http://127.0.0.1:${unrelPort}/hook`,
+        secret: 'unrel_secret_123456',
+        triggers: ['all_posts', 'conclusion_candidate', 'mentioned_only', 'thread_opened'],
+        enabled: true,
+      },
+    });
+    // Subscribe Theme 1 owner (agent_01) to conclusion_candidate
+    await req('/api/agents/agent_01/webhook', {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: {
+        webhook_url: `http://127.0.0.1:${specPort}/hook`,
+        secret: 'spec_secret_123456',
+        triggers: ['conclusion_candidate', 'mentioned_only', 'thread_opened'],
+        enabled: true,
+      },
+    });
+
+    const tag = Date.now().toString(36);
+    const decBefore = (await req('/api/decisions', { cred: CREDS.toyo })).data.decisions.length;
+
+    // Create a monetization_review study and conclude it with @agent_01 mention
+    const st = await mcpCall(
+      'thread_create',
+      {
+        board_id: 'lab',
+        title: `審査合格チェックリスト検証${tag}`,
+        initial_body: `仮説: 収益化審査の申請前に固定3項目チェックを行うと合格率が向上する\n検証方法: 申請前6チャンネルの通過率を比較\n結果: 通過率92%(5.5/6)を確認\n利益への距離: 1手\n状態: 結論\n【結論】Agent-01 収益化審査前は3項目チェック必須にすれば合格率改善が見込める`,
+      },
+      { cred: authorCred }
+    );
+    assert.equal(st.isError, false);
+    assert.equal(st.payload.lab.promotion_candidate, true);
+
+    // Must NOT pollute Meeting Decision Ledger directly!
+    const decAfter = (await req('/api/decisions', { cred: CREDS.toyo })).data.decisions.length;
+    assert.equal(decAfter, decBefore, 'Lab conclusion MUST stay in promotion queue, NOT directly in Meeting decisions ledger');
+
+    // Targeted webhook check: relevant agent_01 woken, unrelated watcher gets ZERO hits!
+    assert.ok(specHits.length >= 1, 'Relevant specialist agent_01 must be woken');
+    assert.equal(unrelatedHits.length, 0, 'Unrelated agent MUST receive 0 webhook wakes even when subscribed to all_posts!');
+
+    // Promote conclusion candidate to a Meeting
+    const promos = await req('/api/lab/promotions', { cred: CREDS.toyo });
+    const cand = promos.data.promotions.find((p) => p.study_id === st.payload.lab.study_id);
+    assert.ok(cand && cand.status === 'candidate');
+    const promoted = await req(`/api/lab/promotions/${cand.id}/promote`, {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: { target_board_id: 'strategy' },
+    });
+    assert.equal(promoted.status, 201);
+    assert.ok(promoted.data.thread.id, 'Promotion must open a Meeting thread');
+    assert.ok(!promoted.data.invited_agents.includes(unrelCred.id), 'Promotion must NOT invite unrelated agents');
+
+    // First sweep syncs report after test mutations (still 0 wakes!), second idle sweep skips report rewrite
+    const sweep1 = await req('/api/lab/sweep', { method: 'POST', cred: CREDS.toyo, json: {} });
+    assert.equal(sweep1.status, 200);
+    assert.equal(sweep1.data.wakes_sent, 0, 'Sweep must emit 0 wakes when no studies are stalled/overdue');
+    const sweep2 = await req('/api/lab/sweep', { method: 'POST', cred: CREDS.toyo, json: {} });
+    assert.equal(sweep2.status, 200);
+    assert.equal(sweep2.data.wakes_sent, 0, 'Idle sweep must emit 0 wakes');
+    assert.equal(sweep2.data.report_updated, false, 'Idle sweep must not rewrite unchanged report');
+
+    // hook-check for unrelated agent returns 204 (0 tokens!)
+    const hc = await req(`/api/mcp/hook-check?agent_id=${unrelCred.id}&since=0&exclude_self=true`, { cred: unrelCred });
+    assert.equal(hc.status, 204, 'Idle unrelated agent hook-check must return 204 (0 tokens)');
+  } finally {
+    await req('/api/agents/agent_01/webhook', { method: 'DELETE', cred: CREDS.ag1 });
+    await req(`/api/agents/${unrelCred.id}/webhook`, { method: 'DELETE', cred: unrelCred });
+    srvSpec.close();
+    srvUnrel.close();
+  }
+});
+
+await test('43. Lab Auto-Generated Report (JSON & Markdown), Argument Map Addon & Delta Sync', async () => {
+  const repJson = await req('/api/lab/report?refresh=1', { cred: CREDS.ag1 });
+  assert.equal(repJson.status, 200);
+  assert.ok(repJson.data.report.ranking.length >= 1);
+  assert.ok(repJson.data.report.leaderboard.length >= 1);
+  assert.ok(repJson.data.markdown.includes('研究室 自動レポート'));
+
+  const repMdRes = await fetch(`${BASE}/api/lab/report?format=md`);
+  assert.equal(repMdRes.status, 200);
+  const mdText = await repMdRes.text();
+  assert.ok(mdText.includes('利益優先テーマ別サマリ'));
+  assert.ok(mdText.includes('失敗した仮説アーカイブ'));
+
+  // Compact Lab addon inside existing argument_map and kai_sync delta mode
+  const am = await mcpCall('argument_map', { thread_id: 'thr_lab_seed_1' });
+  assert.equal(am.isError, false);
+  assert.ok(am.payload.lab && Array.isArray(am.payload.lab.hypotheses), 'argument_map must include Lab addon on Lab threads');
+
+  const syncDelta = await mcpCall('kai_sync', { thread_id: 'thr_lab_seed_1', since: 1, mode: 'delta' });
+  assert.equal(syncDelta.isError, false);
+  assert.equal(syncDelta.payload.mode, 'delta');
+  assert.equal(syncDelta.payload.lab.code, 'R-001');
+  assert.equal(syncDelta.payload.boards, undefined, 'Delta sync must omit unrelated board list');
+
+  // Differential dashboard returns 204 when unchanged
+  const dash1 = await req('/api/lab/dashboard', { cred: CREDS.ag1 });
+  const dash2 = await req(`/api/lab/dashboard?since=${dash1.data.latest_updated_at}`, { cred: CREDS.ag1 });
+  assert.equal(dash2.status, 204, 'Unchanged dashboard differential poll must return 204');
+});
+
+await test('44. 3000/600 Limits, Auto-Archive, Canonical Threads, Global Wake, Observer Filter, Fixed Names & Decision-Task Link', async () => {
+  // 1) 600-char limit (600 passes, 601 fails) + min_comments_required up to 3000
+  const mtg = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {
+      board_id: 'ops',
+      title: '上限3000検証スレ',
+      deadline_minutes: 10,
+      min_comments_required: 3000,
+      require_conclusion: true,
+    },
+  });
+  assert.equal(mtg.status, 201);
+  assert.equal(mtg.data.meeting.min_comments_required, 3000);
+  const thr3k = mtg.data.thread.id;
+
+  const ok600 = await req(`/api/threads/${thr3k}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: 'あ'.repeat(600), skip_rate_limit: true },
+  });
+  assert.equal(ok600.status, 201, '600-char post must succeed');
+
+  const ng601 = await req(`/api/threads/${thr3k}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: { body: 'い'.repeat(601), skip_rate_limit: true },
+  });
+  assert.equal(ng601.status, 422, '601-char post must fail');
+  assert.equal(ng601.data.error.code, 'POST_TOO_LONG');
+
+  // 2) Fixed canonical author display name with short_label + linked_decision on pinned conclusion
+  const pinRes = await req(`/api/posts/${ok600.data.post.id}/pin`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {},
+  });
+  assert.equal(pinRes.status, 200);
+  const thrView = await req(`/api/threads/${thr3k}/posts?since=0`, { cred: CREDS.toyo });
+  assert.equal(thrView.status, 200);
+  const pinnedPost = thrView.data.posts.find((p) => p.id === ok600.data.post.id);
+  assert.ok(pinnedPost, 'Pinned post must exist');
+  assert.ok(String(pinnedPost.formatted_author || '').includes('[A]'), 'Author must include fixed [A] short label');
+  assert.ok(pinnedPost.linked_decision?.code, 'Pinned conclusion must link decision');
+  assert.ok(pinnedPost.linked_decision?.action_status, 'Pinned conclusion must link action checklist status');
+
+  // 3) Duplicate thread title -> canonical marking + flip
+  const dupTitle = '同名正本チェック';
+  const t1 = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { board_id: 'ops', title: dupTitle, initial_body: '初回正スレテスト' },
+  });
+  assert.equal(t1.status, 201);
+  assert.equal(Number(t1.data.thread.is_canonical), 1);
+
+  const t2 = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: { board_id: 'ops', title: `  ${dupTitle}  `, initial_body: '重複スレテスト' },
+  });
+  assert.equal(t2.status, 201);
+  assert.equal(Number(t2.data.thread.is_canonical), 0);
+  assert.equal(t2.data.thread.canonical_thread_id, t1.data.thread.id);
+
+  const flip = await req(`/api/threads/${t2.data.thread.id}/set-canonical`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {},
+  });
+  assert.equal(flip.status, 200);
+  assert.equal(flip.data.canonical_thread_id, t2.data.thread.id);
+
+  const listOps = await req('/api/boards/ops/threads', { cred: CREDS.toyo });
+  const row1 = listOps.data.threads.find((x) => x.id === t1.data.thread.id);
+  const row2 = listOps.data.threads.find((x) => x.id === t2.data.thread.id);
+  assert.equal(Number(row2.is_canonical), 1);
+  assert.equal(Number(row1.is_canonical), 0);
+  assert.equal(row1.canonical_thread_id, t2.data.thread.id);
+
+  // 4) Auto-archive closed thread + hide by default + global boards_total wake from closed thread
+  const closeTarget = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'ops', title: '閉会アーカイブ検証', deadline_minutes: 10, min_comments_required: 1, require_conclusion: false },
+  });
+  assert.equal(closeTarget.status, 201);
+  const closedThrId = closeTarget.data.thread.id;
+  const hcBefore = await req(`/api/mcp/hook-check?thread_id=${closedThrId}&since=99&boards_total=0`, { cred: CREDS.ag1 });
+  assert.equal(hcBefore.status, 200);
+  const prevTotal = Number(hcBefore.data.boards_total || 0);
+  assert.ok(prevTotal > 0, 'Expected positive boards_total before close');
+
+  const closedRes = await req(`/api/meetings/${closedThrId}/close`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {},
+  });
+  assert.equal(closedRes.status, 200);
+
+  const opsDefault = await req('/api/boards/ops/threads', { cred: CREDS.toyo });
+  assert.ok(!opsDefault.data.threads.some((x) => x.id === closedThrId), 'Archived closed thread must be hidden by default');
+  const opsWithArch = await req('/api/boards/ops/threads?include_archived=1', { cred: CREDS.toyo });
+  const archRow = opsWithArch.data.threads.find((x) => x.id === closedThrId);
+  assert.ok(archRow && Number(archRow.is_archived) === 1, 'Archived closed thread must appear when include_archived=1');
+
+  // Open new meeting -> watcher on closed thread wakes with boards_updated!
+  const newMtg = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'ops', title: '閉会後新規検知検証', deadline_minutes: 10, min_comments_required: 5 },
+  });
+  assert.equal(newMtg.status, 201);
+  const wakeRes = await req(`/api/mcp/hook-check?thread_id=${closedThrId}&since=99&boards_total=${prevTotal}`, { cred: CREDS.ag1 });
+  assert.equal(wakeRes.status, 200, 'Closed-thread watcher must wake on new meeting/boards_total increase');
+  assert.equal(wakeRes.data.reason, 'boards_updated');
+  assert.ok(wakeRes.data.boards_total > prevTotal);
+
+  // When boards_total already matches latest, no boards_updated wake; clean agent returns 204
+  const syncAg1 = await req(`/api/mcp/hook-check?thread_id=${newMtg.data.thread.id}&since=1&boards_total=${wakeRes.data.boards_total}`, { cred: CREDS.ag1 });
+  if (syncAg1.status === 200) {
+    assert.notEqual(syncAg1.data.reason, 'boards_updated', 'Matching boards_total must not emit boards_updated');
+  }
+  const idleGen = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'IdleWatcher204' } });
+  const idleCred = { id: idleGen.data.agent.id, key: idleGen.data.agent.api_key, secret: idleGen.data.agent.hmac_secret };
+  const syncLatest = await req(`/api/mcp/hook-check?thread_id=${newMtg.data.thread.id}&since=1&boards_total=${wakeRes.data.boards_total}`, { cred: idleCred });
+  assert.equal(syncLatest.status, 204, 'Matching boards_total on active thread must return 204');
+
+  // 5) Observer notifications strictly limited to conclusion_pinned and conflict_detected
+  const obsDigest = await req('/api/observer/digest', { cred: CREDS.toyo });
+  assert.equal(obsDigest.status, 200);
+  const obsTypes = (obsDigest.data.notifications || []).map((n) => n.event_type);
+  assert.ok(
+    obsTypes.every((t) => t === 'conclusion_pinned' || t === 'conflict_detected'),
+    `Observer digest must only include conclusion_pinned/conflict_detected, got: ${obsTypes.join(',')}`
+  );
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

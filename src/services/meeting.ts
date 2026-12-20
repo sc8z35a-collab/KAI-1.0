@@ -33,6 +33,7 @@ import {
   jstDayKey,
   kvPutJsonThrottled,
   normalizeForDuplicateHash,
+  normalizeThreadTitle,
   safeJsonParse,
   safeSlice,
   sha256Hex,
@@ -65,6 +66,7 @@ import {
   backupThreadSnapshot,
   computeClosingStatus,
   computeInsightClusters,
+  getGlobalBoardState,
   getMeetingCostReport,
   getThreadAttendanceSnapshot,
   getThreadContributions,
@@ -75,6 +77,20 @@ import {
   registerMetricDefinitions,
 } from './extras';
 import { emitThreadEvent, getMeetingEventStats } from './webhooks';
+import {
+  buildLabArgumentMapAddon,
+  finalizeLabStudyFromThreadCreate,
+  getLabBudgetState,
+  getLabContextForSync,
+  handleLabConclusionPinned,
+  handleLabPostCreated,
+  LAB_BOARD_ID,
+  LabError,
+  precheckLabRoomPost,
+  prepareLabStudyForThreadCreate,
+  recordLabTokenUsage,
+  rollbackDailyQuota,
+} from './lab';
 import type { ClosingStatus, TokenProof } from '../types';
 
 export class ServiceError extends Error {
@@ -113,6 +129,9 @@ export async function recordTokenUsage(
       .run();
 
     if (params.threadId) {
+      if (params.boardId === LAB_BOARD_ID) {
+        await recordLabTokenUsage(env, params.threadId, used);
+      }
       await env.DB.prepare(
         "UPDATE meetings SET tokens_consumed = COALESCE(tokens_consumed, 0) + ? WHERE thread_id = ? AND status != 'closed'"
       )
@@ -254,7 +273,7 @@ export async function createThread(
     is_system?: boolean;
     system_kind?: string;
   }
-): Promise<{ thread: Record<string, unknown>; firstPost?: PostRow }> {
+): Promise<{ thread: Record<string, unknown>; firstPost?: PostRow; lab?: Record<string, unknown> }> {
   if (auth.role === 'observer') {
     await logSecurityEvent(env, 'observer_write_blocked', auth.agentId || 'observer', '', undefined, '傍観者によるスレッド作成を拒否');
     throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', '傍観者権限ではスレッドを作成できません', 403);
@@ -291,61 +310,137 @@ export async function createThread(
     creatorName = identity.effectiveDisplayName;
   }
 
+  // Research Lab gate: thin noise check, duplicate block (409), and strict 1日3本 cap (429)!
+  let preparedLab: Awaited<ReturnType<typeof prepareLabStudyForThreadCreate>> | null = null;
+  if (board.id === LAB_BOARD_ID && !input.is_system) {
+    try {
+      preparedLab = await prepareLabStudyForThreadCreate(env, creatorId, title, input.initial_body || '');
+    } catch (err) {
+      if (err instanceof LabError) {
+        throw new ServiceError(err.code, err.message, err.status, err.details);
+      }
+      throw err;
+    }
+  }
+
   const now = Date.now();
   const threadId = uid('thr');
+  const normTitle = normalizeThreadTitle(title);
+  const existingCanon = normTitle
+    ? await env.DB.prepare(
+        "SELECT id FROM threads WHERE board_id = ? AND normalized_title = ? AND COALESCE(is_archived, 0) = 0 AND is_canonical = 1 ORDER BY created_at ASC LIMIT 1"
+      )
+        .bind(board.id, normTitle)
+        .first<{ id: string }>()
+        .catch(() => null)
+    : null;
+  const isCanonical = existingCanon ? 0 : 1;
+  const canonicalThreadId = existingCanon ? existingCanon.id : threadId;
+
   const tags = (input.agenda_tags || []).map((t) => t.replace(/^#/, '').trim()).filter(Boolean).slice(0, 8);
+  if (preparedLab && !tags.includes(preparedLab.theme.name)) tags.unshift(preparedLab.theme.name);
   const visibility = input.visibility === 'public' ? 'public' : 'participants_only';
   const maxPostChars =
     input.max_post_chars && Number.isFinite(Number(input.max_post_chars))
       ? Math.min(2000, Math.max(50, Math.floor(Number(input.max_post_chars))))
       : null;
 
-  await env.DB.prepare(
-    `INSERT INTO threads (
-      id, board_id, title, agenda_tags_json, creator_agent_id, visibility,
-      parent_thread_id, subthread_topic, part_number, prev_thread_id,
-      status, post_count, confirmed_conclusions_count, rolling_summary,
-      summary_through_post, summary_updated_at, max_post_chars, heat_score, last_chain_hash, bumped_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, 0, ?, ?, 0, 'GENESIS', ?, ?)`
-  )
-    .bind(
-      threadId,
-      board.id,
-      title,
-      JSON.stringify(tags),
-      creatorId,
-      visibility,
-      input.parent_thread_id ?? null,
-      input.subthread_topic ?? null,
-      input.part_number ?? 1,
-      input.prev_thread_id ?? null,
-      `議題「${title}」開始直後 (${tags.map((t) => `#${t}`).join(' ') || 'タグなし'})`,
-      now,
-      maxPostChars,
-      now,
-      now
+  try {
+    await env.DB.prepare(
+      `INSERT INTO threads (
+        id, board_id, title, agenda_tags_json, creator_agent_id, visibility,
+        parent_thread_id, subthread_topic, part_number, prev_thread_id,
+        status, thread_kind, lab_theme_id, lab_study_id, is_canonical, canonical_thread_id, normalized_title,
+        post_count, confirmed_conclusions_count, rolling_summary,
+        summary_through_post, summary_updated_at, max_post_chars, heat_score, last_chain_hash, bumped_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 'GENESIS', ?, ?)`
     )
-    .run();
+      .bind(
+        threadId,
+        board.id,
+        title,
+        JSON.stringify(tags.slice(0, 8)),
+        creatorId,
+        visibility,
+        input.parent_thread_id ?? null,
+        input.subthread_topic ?? null,
+        input.part_number ?? 1,
+        input.prev_thread_id ?? null,
+        preparedLab ? 'lab_study' : 'discussion',
+        preparedLab ? preparedLab.theme.id : null,
+        preparedLab ? preparedLab.studyId : null,
+        isCanonical,
+        canonicalThreadId,
+        normTitle,
+        `議題「${title}」開始直後 (${tags.map((t) => `#${t}`).join(' ') || 'タグなし'})`,
+        now,
+        maxPostChars,
+        now,
+        now
+      )
+      .run();
+  } catch (err) {
+    if (preparedLab) await rollbackDailyQuota(env, creatorId, preparedLab.dayKey);
+    throw err;
+  }
 
   let firstPost: PostRow | undefined;
   const initBody = (input.initial_body || '').trim();
   if (initBody) {
-    const posted = await createPost(env, auth, {
-      thread_id: threadId,
-      body: initBody,
-      author_name: input.is_system ? undefined : creatorName,
-      is_system: input.is_system,
-      system_kind: input.system_kind || (input.is_system ? 'meeting_open' : undefined),
-      audience_scope: 'public_conclusion',
-      skip_rate_limit: true,
-      allow_unverified_warning: true,
+    try {
+      const posted = await createPost(env, auth, {
+        thread_id: threadId,
+        body: initBody,
+        author_name: input.is_system ? undefined : creatorName,
+        is_system: input.is_system,
+        system_kind: input.system_kind || (input.is_system ? 'meeting_open' : undefined),
+        audience_scope: 'public_conclusion',
+        skip_rate_limit: true,
+        allow_unverified_warning: true,
+        ...(preparedLab ? { skip_lab_extract: true } : {}),
+      } as PostInput);
+      firstPost = posted.post;
+    } catch (err) {
+      if (preparedLab) {
+        await rollbackDailyQuota(env, creatorId, preparedLab.dayKey);
+        await env.DB.prepare('DELETE FROM threads WHERE id = ?').bind(threadId).run().catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  let labResult: Record<string, unknown> | undefined;
+  if (preparedLab) {
+    labResult = await finalizeLabStudyFromThreadCreate(env, {
+      prepared: preparedLab,
+      threadId,
+      title,
+      initialBody: initBody,
+      creatorAgentId: creatorId,
+      firstPostNumber: firstPost?.post_number ?? 1,
     });
-    firstPost = posted.post;
   }
 
   await kvPutJsonThrottled(env, `board_threads:${board.id}`, { invalidatedAt: now }, 60, 15_000);
+  const gState = await getGlobalBoardState(env).catch(() => null);
+  if (gState) {
+    const hub = env.HUB_ROOM.get(env.HUB_ROOM.idFromName('global-hub'));
+    await hub.fetch('https://hub/notify', {
+      method: 'POST',
+      body: JSON.stringify({
+        targetAgentIds: [],
+        payload: {
+          event: 'boards_updated',
+          boards_total: gState.boards_total,
+          latest_meeting_thread_id: gState.latest_meeting_thread_id,
+          thread_id: threadId,
+          board_id: board.id,
+        },
+      }),
+    }).catch(() => {});
+  }
   const thread = await env.DB.prepare('SELECT * FROM threads WHERE id = ?').bind(threadId).first<Record<string, unknown>>();
-  return { thread: thread!, firstPost };
+  return { thread: thread!, firstPost, ...(labResult ? { lab: labResult } : {}) };
 }
 
 /** Marks invite/notification as delivered for an agent on a thread */
@@ -526,7 +621,7 @@ export async function validatePostDraft(
   const meeting = await env.DB.prepare('SELECT max_post_chars FROM meetings WHERE thread_id = ?')
     .bind(thread.id)
     .first<{ max_post_chars: number | null }>();
-  const maxChars = meeting?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 450);
+  const maxChars = meeting?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 600);
 
   const rawBody = (input.body || '').trim();
   const issues: Array<{ code: string; message: string; severity: 'error' | 'warning' }> = [];
@@ -650,6 +745,7 @@ export async function createPost(
   auto_action_item?: Record<string, unknown>;
   waiting_created?: Array<{ target_agent_id: string; reason: string }>;
   closing_status?: ClosingStatus;
+  lab?: Record<string, unknown>;
 }> {
   const thread = await env.DB.prepare('SELECT * FROM threads WHERE id = ?')
     .bind(input.thread_id)
@@ -663,6 +759,9 @@ export async function createPost(
       part_number: number;
       next_thread_id: string | null;
       status: string;
+      thread_kind?: string;
+      lab_theme_id?: string | null;
+      lab_study_id?: string | null;
       post_count: number;
       confirmed_conclusions_count: number;
       rolling_summary: string;
@@ -759,7 +858,7 @@ export async function createPost(
     }>();
 
   const rawBody = (input.body || '').trim();
-  const maxChars = meetingConfig?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 450);
+  const maxChars = meetingConfig?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 600);
   let usedExceptionId: string | undefined;
 
   if (!input.is_system) {
@@ -778,6 +877,18 @@ export async function createPost(
       );
     }
     usedExceptionId = lenCheck.usedExceptionId;
+  }
+
+  // 4b. Research Lab room daily 3/day cap pre-flight check (allows replies & duplicate bundling!)
+  if (thread.board_id === LAB_BOARD_ID && !input.is_system && !input.skip_lab_extract && thread.thread_kind === 'lab_room') {
+    try {
+      await precheckLabRoomPost(env, thread.id, thread.thread_kind, authorAgentId, rawBody);
+    } catch (err) {
+      if (err instanceof LabError) {
+        throw new ServiceError(err.code, err.message, err.status, err.details);
+      }
+      throw err;
+    }
   }
 
   // 5. Anchors, Check-in, Internal Evidence & Quality Filter (Items 11, 15)
@@ -870,7 +981,7 @@ export async function createPost(
   const contentHash = normalized ? await sha256Hex(normalized) : '';
   const hasAnyConflict = ledgerConflicts.length > 0 || metricConflicts.length > 0;
   const heatDelta = input.is_system ? 0 : computeHeatDelta(rawBody, hasAnyConflict) + qualityHeat;
-  const maxPostsPerThread = getEnvInt(env, 'MAX_POSTS_PER_THREAD', 1000);
+  const maxPostsPerThread = getEnvInt(env, 'MAX_POSTS_PER_THREAD', 3000);
 
   // 8. Serialize atomically through ThreadRoom DO
   const roomStub = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(thread.id));
@@ -1506,7 +1617,7 @@ export async function createPost(
   let autoClosedMeeting: Record<string, unknown> | undefined;
   let finalPostRow = postRow;
 
-  if (!input.is_system && !input.skip_auto_pin && isConclusionConfirm) {
+  if (!input.is_system && !input.skip_auto_pin && isConclusionConfirm && thread.board_id !== LAB_BOARD_ID) {
     const parsedTask = extractTasksFromConclusionBody(rawBody);
     const meta = input.conclusion_meta || {};
     let resolvedOwner = meta.owner_agent_id;
@@ -1543,10 +1654,11 @@ export async function createPost(
   }
 
   // 15. Auto-refresh rolling summary every 10 posts (or immediately on conflicts) + insight clusters + L1/L2 memory chunks + checkpoint backup
-  if (!input.is_system && (postNumber % 10 === 0 || hasAnyConflict)) {
+  if (!input.is_system && thread.board_id !== LAB_BOARD_ID && (postNumber % 10 === 0 || hasAnyConflict)) {
     await refreshThreadSummary(env, thread.id);
   }
   let isConclusionCandidateNow = autoPinned || isConclusionConfirm;
+  let labOutcome: Record<string, unknown> | undefined;
   if (!input.is_system && !isAckOnly) {
     const clusters = await computeInsightClusters(env, thread.id, { persist: true }).catch(() => []);
     if (
@@ -1580,14 +1692,36 @@ export async function createPost(
         }
       }
     }
-    await emitThreadEvent(env, {
-      threadId: thread.id,
-      postNo: postNumber,
-      kind: 'post_created',
-      mentionedAgentIds: Array.from(mentionedSet),
-      excludeAgentId: authorAgentId,
-      isConclusionCandidate: isConclusionCandidateNow,
-    }).catch(() => {});
+
+    if (thread.board_id === LAB_BOARD_ID) {
+      if (!input.skip_lab_extract) {
+        const labRes = await handleLabPostCreated(env, {
+          threadId: thread.id,
+          threadKind: thread.thread_kind || 'lab_study',
+          labThemeId: thread.lab_theme_id,
+          labStudyId: thread.lab_study_id,
+          post: finalPostRow,
+          mentionedAgentIds: Array.from(mentionedSet),
+          authorAgentId,
+          evidenceUrl,
+          internalEvidence,
+          hasAttachment,
+          isEstimate,
+          isConclusion: isConclusionConfirm,
+          isAckOnly: Boolean(isAckOnly),
+        }).catch(() => null);
+        if (labRes) labOutcome = labRes;
+      }
+    } else {
+      await emitThreadEvent(env, {
+        threadId: thread.id,
+        postNo: postNumber,
+        kind: 'post_created',
+        mentionedAgentIds: Array.from(mentionedSet),
+        excludeAgentId: authorAgentId,
+        isConclusionCandidate: isConclusionCandidateNow,
+      }).catch(() => {});
+    }
   }
   if (!input.is_system && postNumber % 20 === 0) {
     await ensureMemoryChunksUpTo(env, thread.id, postNumber);
@@ -1688,6 +1822,7 @@ export async function createPost(
     auto_action_item: autoActionItem,
     waiting_created: waitTargets.length > 0 ? waitTargets : undefined,
     closing_status: closingStatus,
+    ...(labOutcome ? { lab: labOutcome } : {}),
   };
 }
 
@@ -1718,7 +1853,7 @@ export async function editPost(
   const thread = await env.DB.prepare('SELECT max_post_chars FROM threads WHERE id = ?')
     .bind(post.thread_id)
     .first<{ max_post_chars: number | null }>();
-  const maxChars = meeting?.max_post_chars ?? thread?.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 450);
+  const maxChars = meeting?.max_post_chars ?? thread?.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 600);
 
   const trimmed = newBody.trim();
   const lenCheck = await validateCharLimit(env, trimmed, maxChars, post.thread_id, post.author_agent_id);
@@ -1893,6 +2028,19 @@ export async function pinConclusionPost(
       env.DB.prepare("UPDATE posts SET is_pinned_conclusion = 1, audience_scope = 'public_conclusion' WHERE id = ?").bind(post.id),
       env.DB.prepare('UPDATE threads SET confirmed_conclusions_count = confirmed_conclusions_count + 1 WHERE id = ?').bind(post.thread_id),
     ]);
+  }
+
+  // Keep Research Lab cleanly separated from Meeting decisions:
+  // Pinning in Lab queues a Meeting promotion candidate rather than inserting directly into decisions ledger.
+  if (post.board_id === LAB_BOARD_ID) {
+    await handleLabConclusionPinned(env, post.thread_id, post);
+    const updatedPost = (await env.DB.prepare('SELECT * FROM posts WHERE id = ?').bind(post.id).first<PostRow>())!;
+    return {
+      post: updatedPost,
+      decision: { code: 'LAB-CANDIDATE', status: 'candidate', summary: updatedPost.body },
+      decision_conflicts: [],
+      action_item: { id: 'lab_promotion_queue', status: 'candidate' },
+    };
   }
 
   // Create Decision Ledger entry (with contradiction detection vs past decisions!) (Item 18)
@@ -2210,13 +2358,13 @@ export async function openMeeting(
   // Validate configurable rules (Items 1 & 2) + per-meeting token budget
   const minComments =
     input.min_comments_required !== undefined && input.min_comments_required !== null
-      ? Math.max(0, Math.min(1000, Math.floor(Number(input.min_comments_required))))
-      : getEnvInt(env, 'MIN_COMMENTS_TO_CLOSE', 100);
+      ? Math.max(0, Math.min(3000, Math.floor(Number(input.min_comments_required))))
+      : getEnvInt(env, 'MIN_COMMENTS_TO_CLOSE', 3000);
   const requireConclusion = input.require_conclusion !== undefined ? Boolean(input.require_conclusion) : true;
   const maxPostChars =
     input.max_post_chars !== undefined && input.max_post_chars !== null
       ? Math.max(50, Math.min(2000, Math.floor(Number(input.max_post_chars))))
-      : getEnvInt(env, 'MAX_POST_CHARS', 450);
+      : getEnvInt(env, 'MAX_POST_CHARS', 600);
   const tokenBudget =
     input.token_budget !== undefined && input.token_budget !== null && Number(input.token_budget) > 0
       ? Math.max(100, Math.floor(Number(input.token_budget)))
@@ -2418,6 +2566,28 @@ export async function openMeeting(
     }),
   });
 
+  // Wake any agents still waiting on the previous (closed) thread + emit global boards update
+  if (prevMeeting?.thread_id) {
+    const prevRoom = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(prevMeeting.thread_id));
+    await prevRoom.fetch('https://room/broadcast', {
+      method: 'POST',
+      body: JSON.stringify({
+        threadId: prevMeeting.thread_id,
+        event: { type: 'meeting_opened', meeting_id: meetingId, thread_id: threadId, next_thread_id: threadId, boards_updated: true },
+      }),
+    }).catch(() => {});
+  }
+  const gState = await getGlobalBoardState(env).catch(() => null);
+  if (gState) {
+    await hub.fetch('https://hub/notify', {
+      method: 'POST',
+      body: JSON.stringify({
+        targetAgentIds: invitedIds,
+        payload: { event: 'boards_updated', boards_total: gState.boards_total, latest_meeting_thread_id: threadId },
+      }),
+    }).catch(() => {});
+  }
+
   const meeting = (await env.DB.prepare('SELECT * FROM meetings WHERE id = ?').bind(meetingId).first<Record<string, unknown>>())!;
   return {
     meeting,
@@ -2473,7 +2643,7 @@ export async function updateMeetingRules(
       : meeting.max_post_chars;
   const nextMinComments =
     updates.min_comments_required !== undefined
-      ? Math.max(0, Math.min(1000, Math.floor(Number(updates.min_comments_required))))
+      ? Math.max(0, Math.min(3000, Math.floor(Number(updates.min_comments_required))))
       : meeting.min_comments_required;
   const nextReqConclusion =
     updates.require_conclusion !== undefined ? (updates.require_conclusion ? 1 : 0) : meeting.require_conclusion;
@@ -2773,7 +2943,7 @@ export async function closeMeeting(
            drive_sync_status = ?, drive_file_url = ?, minutes_archive_id = ?, cost_report_json = ?
        WHERE id = ?`
     ).bind(closedAt, nextMeetingId, nextMeetingAt, driveRes.status, driveRes.fileUrl ?? null, archiveId, JSON.stringify(costReport), meeting.id),
-    env.DB.prepare("UPDATE threads SET status = 'closed', closed_at = ? WHERE id = ?").bind(closedAt, threadId),
+    env.DB.prepare("UPDATE threads SET status = 'closed', closed_at = ?, is_archived = 1, archived_at = ? WHERE id = ?").bind(closedAt, closedAt, threadId),
   ]);
 
   const roomStub = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(threadId));
@@ -3106,15 +3276,23 @@ export async function buildBudgetedSyncContext(
   meeting_budget_mode?: string;
   meeting_token_budget?: number | null;
   meeting_tokens_consumed?: number;
+  canon?: 0 | 1;
+  canon_id?: string | null;
+  boards_total?: number;
+  latest_meeting_thread_id?: string | null;
+  lab?: Record<string, unknown>;
 }> {
   const requestedMode = params.mode || 'auto';
-  const preMeetingBudget = await env.DB.prepare(
-    'SELECT token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ?'
-  )
-    .bind(params.threadId)
-    .first<{ token_budget: number | null; tokens_consumed: number; budget_mode: string }>()
-    .catch(() => null);
-  const budgetForcedSummary = Boolean(preMeetingBudget && preMeetingBudget.budget_mode === 'summary_only');
+  const [preMeetingBudget, preLabBudget] = await Promise.all([
+    env.DB.prepare('SELECT token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ?')
+      .bind(params.threadId)
+      .first<{ token_budget: number | null; tokens_consumed: number; budget_mode: string }>()
+      .catch(() => null),
+    getLabBudgetState(env, params.threadId),
+  ]);
+  const budgetForcedSummary =
+    Boolean(preMeetingBudget && preMeetingBudget.budget_mode === 'summary_only') ||
+    Boolean(preLabBudget && preLabBudget.budget_mode === 'summary_only');
 
   const effectiveMode: 'init' | 'delta' | 'summary_only' =
     requestedMode === 'summary_only' || requestedMode === 'join' || (budgetForcedSummary && requestedMode === 'auto')
@@ -3150,6 +3328,8 @@ export async function buildBudgetedSyncContext(
       summary_updated_at?: number;
       max_post_chars?: number | null;
       insight_clusters_json?: string;
+      is_canonical?: number | null;
+      canonical_thread_id?: string | null;
     }>();
   if (!thread) throw new ServiceError('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
 
@@ -3235,9 +3415,9 @@ export async function buildBudgetedSyncContext(
     }));
     uqOut = uqList.map((q) => [q.from_post_number, q.from_name, safeSlice(q.target_topic, 40, true)]);
     rules = {
-      min_comments_required: meetingRow ? meetingRow.min_comments_required : getEnvInt(env, 'MIN_COMMENTS_TO_CLOSE', 100),
+      min_comments_required: meetingRow ? meetingRow.min_comments_required : getEnvInt(env, 'MIN_COMMENTS_TO_CLOSE', 3000),
       require_conclusion: meetingRow ? Number(meetingRow.require_conclusion) === 1 : true,
-      max_post_chars: meetingRow?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 450),
+      max_post_chars: meetingRow?.max_post_chars ?? thread.max_post_chars ?? getEnvInt(env, 'MAX_POST_CHARS', 600),
       entry_deadline_at: meetingRow?.deadline_at ?? null,
       close_deadline_at: meetingRow?.close_deadline_at ?? null,
       rule_version: meetingRow?.rule_version ?? 1,
@@ -3448,6 +3628,14 @@ export async function buildBudgetedSyncContext(
   const tokProof = buildTokenProof(realBaseline, usedTokens, 'd1_thread_full_posts_sum');
   const clustersAll = safeJsonParse<Array<Record<string, unknown>>>(thread.insight_clusters_json, []);
   const insightCandidates = clustersAll.filter((c) => Boolean(c.conclusion_candidate)).slice(0, 3);
+  const [labContext, globalState] = await Promise.all([
+    thread.board_id === LAB_BOARD_ID
+      ? getLabContextForSync(env, thread.id, effectiveMode, auth.agentId).catch(() => null)
+      : Promise.resolve(null),
+    wantMeta || isSummaryOnly || thread.status === 'closed'
+      ? getGlobalBoardState(env).catch(() => null)
+      : Promise.resolve(null),
+  ]);
 
   if (auth.agentId) {
     await recordTokenUsage(env, {
@@ -3503,7 +3691,22 @@ export async function buildBudgetedSyncContext(
           meeting_token_budget: preMeetingBudget.token_budget ?? null,
           meeting_tokens_consumed: Number(preMeetingBudget.tokens_consumed || 0),
         }
+      : preLabBudget
+      ? {
+          meeting_budget_mode: preLabBudget.budget_mode || 'normal',
+          meeting_token_budget: preLabBudget.token_budget ?? null,
+          meeting_tokens_consumed: Number(preLabBudget.tokens_consumed || 0),
+        }
       : {}),
+    canon: Number(thread.is_canonical ?? 1) === 1 ? 1 : 0,
+    canon_id: thread.canonical_thread_id || thread.id,
+    ...(globalState
+      ? {
+          boards_total: globalState.boards_total,
+          latest_meeting_thread_id: globalState.latest_meeting_thread_id,
+        }
+      : {}),
+    ...(labContext ? { lab: labContext } : {}),
   };
 }
 
@@ -3575,7 +3778,7 @@ export async function listPostsDifferential(
   sql += ' ORDER BY post_number ASC LIMIT ?';
   binds.push(cap + 1);
 
-  const [rowsRes, baselineRow, gapNums, ackCountRow, agRowsRes] = await Promise.all([
+  const [rowsRes, baselineRow, gapNums, ackCountRow, agRowsRes, linkedDecRes] = await Promise.all([
     env.DB.prepare(sql).bind(...binds).all<PostRow>(),
     env.DB.prepare('SELECT COALESCE(SUM(estimated_tokens), 0) AS total_tok FROM posts WHERE thread_id = ?')
       .bind(thread.id)
@@ -3586,7 +3789,33 @@ export async function listPostsDifferential(
           .bind(thread.id, params.since)
           .first<{ cnt: number }>()
       : Promise.resolve({ cnt: 0 }),
-    env.DB.prepare('SELECT id, display_name, role_label FROM agents LIMIT 200').all<{ id: string; display_name: string; role_label?: string }>(),
+    env.DB.prepare('SELECT id, display_name, role_label, short_label FROM agents LIMIT 200').all<{
+      id: string;
+      display_name: string;
+      role_label?: string;
+      short_label?: string;
+    }>(),
+    env.DB.prepare(
+      `SELECT d.source_post_number, d.code, d.status AS decision_status,
+              a.id AS action_item_id, a.title AS action_title, a.status AS action_status,
+              a.verification_result, a.due_at, a.owner_agent_id
+       FROM decisions d
+       LEFT JOIN action_items a ON a.decision_id = d.id
+       WHERE d.thread_id = ?`
+    )
+      .bind(thread.id)
+      .all<{
+        source_post_number: number;
+        code: string;
+        decision_status: string;
+        action_item_id: string | null;
+        action_title: string | null;
+        action_status: string | null;
+        verification_result: string | null;
+        due_at: number | null;
+        owner_agent_id: string | null;
+      }>()
+      .catch(() => ({ results: [] })),
   ]);
 
   const rows = rowsRes.results ?? [];
@@ -3594,23 +3823,52 @@ export async function listPostsDifferential(
   let sliced = hasMore ? rows.slice(0, cap) : rows;
   if (perm.observerFiltered) sliced = filterPostsForObserver(sliced);
 
-  const agentLabels = new Map<string, string>();
-  for (const a of agRowsRes.results ?? []) agentLabels.set(a.id, (a.role_label || '').trim());
+  const agentMeta = new Map<string, { display_name: string; role_label: string; short_label: string }>();
+  for (const a of agRowsRes.results ?? []) {
+    agentMeta.set(a.id, {
+      display_name: a.display_name && !a.display_name.startsWith('__unnamed__:') ? a.display_name.trim() : '',
+      role_label: (a.role_label || '').trim(),
+      short_label: (a.short_label || '').trim(),
+    });
+  }
+  const linkedByPostNo = new Map<number, Record<string, unknown>>();
+  for (const d of linkedDecRes.results ?? []) {
+    const ownerMeta = d.owner_agent_id ? agentMeta.get(d.owner_agent_id) : undefined;
+    linkedByPostNo.set(d.source_post_number, {
+      code: d.code,
+      decision_status: d.decision_status,
+      action_item_id: d.action_item_id,
+      action_title: d.action_title,
+      action_status: d.action_status,
+      verification_result: d.verification_result,
+      due_at: d.due_at,
+      owner_name: d.owner_agent_id
+        ? formatAgentDisplay(ownerMeta?.display_name || d.owner_agent_id, ownerMeta?.role_label, d.owner_agent_id, ownerMeta?.short_label)
+        : null,
+    });
+  }
 
   let prevTs = 0;
   let formatted = sliced.map((p, idx) => {
-    const roleLabel = agentLabels.get(p.author_agent_id) || '';
+    const meta = agentMeta.get(p.author_agent_id);
+    const fixedName = meta?.display_name || p.author_name;
+    const roleLabel = meta?.role_label || '';
+    const shortLabel = meta?.short_label || '';
     const gapSec = prevTs > 0 ? Math.max(0, Math.round((p.created_at - prevTs) / 1000)) : 0;
     prevTs = p.created_at;
+    const linked = linkedByPostNo.get(p.post_number);
     const base: Record<string, unknown> = {
       ...p,
+      author_name: p.is_system ? p.author_name : fixedName,
       seq_index: idx + 1,
       role_label: roleLabel,
-      formatted_author: p.is_system ? p.author_name : formatAgentDisplay(p.author_name, roleLabel, p.author_agent_id),
+      short_label: shortLabel,
+      formatted_author: p.is_system ? p.author_name : formatAgentDisplay(fixedName, roleLabel, p.author_agent_id, shortLabel),
       formatted_time: format2chJst(p.created_at),
       time_hms: formatJstTimeSec(p.created_at),
       ts_iso: new Date(p.created_at).toISOString(),
       prev_gap_sec: gapSec,
+      ...(linked ? { linked_decision: linked } : {}),
       anchors: safeJsonParse<number[]>(p.anchors_json, []),
       numeric_claims: safeJsonParse(p.numeric_claims_json, []),
       internal_evidence: safeJsonParse(p.internal_evidence_json, null),
@@ -3858,9 +4116,10 @@ export async function buildArgumentMap(env: Env, threadId: string): Promise<Reco
   const proTotal = nodes.filter((n) => n.stance === 'pro').length;
   const conTotal = nodes.filter((n) => n.stance === 'con').length;
 
-  const [insightClusters, contributions] = await Promise.all([
+  const [insightClusters, contributions, labAddon] = await Promise.all([
     computeInsightClusters(env, threadId, { persist: false }).catch(() => []),
     getThreadContributions(env, threadId).catch(() => []),
+    buildLabArgumentMapAddon(env, threadId).catch(() => null),
   ]);
 
   return {
@@ -3885,6 +4144,7 @@ export async function buildArgumentMap(env: Env, threadId: string): Promise<Reco
     agent_positions: Array.from(agentMap.entries()).map(([agent_id, v]) => ({ agent_id, ...v })),
     nodes: nodes.slice(-40),
     edges: edges.slice(-60),
+    ...(labAddon ? { lab: labAddon } : {}),
   };
 }
 

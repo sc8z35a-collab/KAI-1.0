@@ -420,7 +420,7 @@ export class ThreadRoom extends DurableObject<Env> {
       }
 
       // (D) Check rollover limit
-      const maxPerThread = req.maxPostsPerThread ?? getEnvInt(this.env, 'MAX_POSTS_PER_THREAD', 1000);
+      const maxPerThread = req.maxPostsPerThread ?? getEnvInt(this.env, 'MAX_POSTS_PER_THREAD', 3000);
       if (state.postCount >= maxPerThread) {
         return Response.json({
           ok: false,

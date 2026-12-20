@@ -15,6 +15,7 @@ import {
 } from '../utils';
 import { SANDBOX_BOARD_ID, TOKEN_ESTIMATOR_METHOD, TOKEN_REDUCTION_FORMULA } from '../constants';
 import { getMeetingEventStats } from './webhooks';
+import { searchLabKnowledge } from './lab';
 
 export async function isSandboxBoard(env: Env, boardId: string): Promise<boolean> {
   if (boardId === SANDBOX_BOARD_ID) return true;
@@ -953,6 +954,8 @@ export async function searchKnowledgeBase(
   threads: Array<Record<string, unknown>>;
   minutes: Array<Record<string, unknown>>;
   metric_definitions: Array<Record<string, unknown>>;
+  lab_studies: Array<Record<string, unknown>>;
+  failed_hypotheses: Array<Record<string, unknown>>;
   potential_conflicts: Array<Record<string, unknown>>;
   search_engine: string;
 }> {
@@ -967,6 +970,8 @@ export async function searchKnowledgeBase(
       threads: [],
       minutes: [],
       metric_definitions: [],
+      lab_studies: [],
+      failed_hypotheses: [],
       potential_conflicts: [],
       search_engine: 'none',
     };
@@ -1069,6 +1074,8 @@ export async function searchKnowledgeBase(
       .all<Record<string, unknown>>()
   ).results ?? [];
 
+  const labHits = await searchLabKnowledge(env, q, { limit }).catch(() => ({ studies: [], failed_hypotheses: [] }));
+
   // Cross-check decisions vs returned posts for instant contradiction discovery!
   const potentialConflicts: Array<Record<string, unknown>> = [];
   for (const d of decisions) {
@@ -1094,9 +1101,11 @@ export async function searchKnowledgeBase(
     }
   }
 
-  // Unified ranked list (decisions -> metric_defs -> pinned conclusions -> posts -> minutes -> threads)
+  // Unified ranked list (decisions -> lab_failed/lab_study -> metric_defs -> pinned conclusions -> posts -> minutes -> threads)
   const unified: Array<Record<string, unknown>> = [
     ...decisions.map((d) => ({ kind: 'decision', rank: 100, ref: d.code, title: d.title, snippet: d.summary, thread_id: d.thread_id, post_number: d.source_post_number, metric: d.metric_key ? `${d.metric_key}=${d.metric_value}${d.metric_unit || ''}` : '' })),
+    ...labHits.failed_hypotheses.map((f) => ({ kind: 'lab_failed', rank: 96, ref: f.study_code, title: `【失敗仮説】${String(f.title)}`, snippet: `${String(f.hypothesis)} → ${String(f.failure_reason)}`, thread_id: f.thread_id })),
+    ...labHits.studies.map((s) => ({ kind: 'lab_study', rank: s.is_deprioritized ? 30 : 92, ref: s.study_code, title: `[${String(s.study_code)}/${String(s.status_label)}] ${String(s.title)}`, snippet: `${String(s.hypothesis)} (距離${String(s.profit_distance_steps)}手/優先${String(s.priority_score)})`, thread_id: s.thread_id })),
     ...metricDefs.map((m) => ({ kind: 'metric', rank: 90, ref: m.metric_key, title: `指標定義: ${m.canonical_name}`, snippet: m.definition, thread_id: m.thread_id })),
     ...posts.map((p) => ({
       kind: 'post',
@@ -1120,6 +1129,8 @@ export async function searchKnowledgeBase(
     threads,
     minutes,
     metric_definitions: metricDefs,
+    lab_studies: labHits.studies,
+    failed_hypotheses: labHits.failed_hypotheses,
     potential_conflicts: potentialConflicts,
     search_engine: searchEngine,
   };
@@ -1136,11 +1147,12 @@ export async function getObserverDigest(
   conflicts: Array<Record<string, unknown>>;
   deadlines: Array<Record<string, unknown>>;
   notifications: Array<Record<string, unknown>>;
+  lab_promotions: Array<Record<string, unknown>>;
 }> {
   const limit = Math.min(30, Math.max(1, opts?.limit ?? 15));
   const now = Date.now();
 
-  const [conclusionsRes, conflictsRes, deadlinesRes, ntfRes] = await Promise.all([
+  const [conclusionsRes, conflictsRes, deadlinesRes, ntfRes, labPromosRes] = await Promise.all([
     env.DB.prepare(
       `SELECT d.code, d.title, d.summary, d.thread_id, d.source_post_number, d.created_at, t.title AS thread_title
        FROM decisions d LEFT JOIN threads t ON t.id = d.thread_id
@@ -1165,9 +1177,15 @@ export async function getObserverDigest(
     env.DB.prepare(
       `SELECT id, event_type, thread_id, safe_pointer_json, created_at
        FROM notifications
-       WHERE event_type IN ('conclusion_pinned', 'conflict_detected', 'deadline_approaching', 'deadline_reminder', 'overdue_nudge', 'meeting_closed', 'rule_changed')
+       WHERE event_type IN ('conclusion_pinned', 'conflict_detected')
        ORDER BY created_at DESC LIMIT ?`
     ).bind(limit).all<Record<string, unknown>>(),
+    env.DB.prepare(
+      `SELECT id, study_code, theme_id, thread_id, title, conclusion_summary, profit_distance_steps, priority_score, status, created_at
+       FROM lab_promotions
+       WHERE status = 'candidate'
+       ORDER BY priority_score DESC LIMIT ?`
+    ).bind(limit).all<Record<string, unknown>>().catch(() => ({ results: [] as Array<Record<string, unknown>> })),
   ]);
 
   return {
@@ -1182,6 +1200,32 @@ export async function getObserverDigest(
       ...n,
       pointer: safeJsonParse(String(n.safe_pointer_json || '{}'), {}),
     })),
+    lab_promotions: labPromosRes.results ?? [],
+  };
+}
+
+/** Global board activity snapshot so agents waiting on a closed thread still catch new meetings/boards updates */
+export async function getGlobalBoardState(env: Env): Promise<{
+  boards_total: number;
+  thread_count: number;
+  latest_thread_id: string | null;
+  latest_meeting_thread_id: string | null;
+  latest_meeting_at: number;
+}> {
+  const [sumRow, latestThr, latestMtg] = await Promise.all([
+    env.DB.prepare('SELECT COALESCE(SUM(post_count), 0) AS total, COUNT(*) AS cnt FROM threads')
+      .first<{ total: number; cnt: number }>(),
+    env.DB.prepare("SELECT id FROM threads WHERE COALESCE(is_archived, 0) = 0 ORDER BY created_at DESC LIMIT 1")
+      .first<{ id: string }>(),
+    env.DB.prepare("SELECT thread_id, opened_at FROM meetings WHERE status != 'closed' ORDER BY opened_at DESC LIMIT 1")
+      .first<{ thread_id: string; opened_at: number }>(),
+  ]);
+  return {
+    boards_total: Number(sumRow?.total ?? 0),
+    thread_count: Number(sumRow?.cnt ?? 0),
+    latest_thread_id: latestThr?.id ?? null,
+    latest_meeting_thread_id: latestMtg?.thread_id ?? null,
+    latest_meeting_at: Number(latestMtg?.opened_at ?? 0),
   };
 }
 
