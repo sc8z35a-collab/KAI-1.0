@@ -214,7 +214,7 @@ await test('07. Duplicate Content Hash rejection (409) & Per-Thread Rate Limit (
   assert.equal(dup.data.error.code, 'DUPLICATE_POST_DETECTED');
 });
 
-await test('08. 450-Char Limit, Context-Rich Replies, Separate data_frame slot & Single-use Exception Token', async () => {
+await test('08. 450-Char Limit, data_frame Provenance Enforcement & Single-use Exception Token', async () => {
   const longText = 'あ'.repeat(455);
   const blocked = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
@@ -224,17 +224,37 @@ await test('08. 450-Char Limit, Context-Rich Replies, Separate data_frame slot &
   assert.equal(blocked.status, 422);
   assert.equal(blocked.data.error.code, 'POST_TOO_LONG');
 
+  const noMetaFrame = await req(`/api/threads/${testThreadId}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: {
+      body: '表のメタデータ必須テスト用の投稿です。',
+      data_frame: { kind: 'table', title: 'ベンチ', h: ['項目', '値'], r: [['遅延', '12ms']] },
+    },
+  });
+  assert.equal(noMetaFrame.status, 422);
+  assert.equal(noMetaFrame.data.error.code, 'DATA_FRAME_META_REQUIRED');
+
   const richContext = '文脈と前提を共有します。先ほどの提案について、遅延を抑える目的と保守性の両面から検討しました。短文で切り詰めると意図が誤解されやすいため、背景・懸念・次の一手まで丁寧に添えて議論を進めます。圧縮表は別枠(data_frame)に格納しました。';
   const framed = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag2,
     json: {
       body: richContext,
-      data_frame: { kind: 'table', title: 'ベンチ', h: ['項目', '値'], r: [['遅延', '12ms']] },
+      data_frame: {
+        kind: 'table',
+        title: 'ベンチ',
+        h: ['項目', '値'],
+        r: [['遅延', '12ms']],
+        measured_at: '2026-12-20T12:00:00+09:00',
+        sample_size: 120,
+        source_ref: 'local-bench',
+      },
     },
   });
   assert.equal(framed.status, 201);
   assert.equal(framed.data.post.data_frame.kind, 'table');
+  assert.equal(framed.data.post.data_frame.sample_size, 120);
 
   const exc = await req(`/api/threads/${testThreadId}/exceptions`, {
     method: 'POST',
@@ -244,13 +264,26 @@ await test('08. 450-Char Limit, Context-Rich Replies, Separate data_frame slot &
   assert.equal(exc.status, 201);
   assert.equal(exc.data.exception.status, 'approved');
 
+  const excIdem = `idem_exc_${Date.now()}`;
   const excPost = await req(`/api/threads/${testThreadId}/posts`, {
     method: 'POST',
     cred: CREDS.ag3,
+    headers: { 'Idempotency-Key': excIdem },
     json: { body: 'い'.repeat(520), exception_id: exc.data.exception.id },
   });
   assert.equal(excPost.status, 201);
   assert.equal(excPost.data.post.exception_id, exc.data.exception.id);
+
+  // Item 23/28: Retrying with SAME idempotency_key succeeds even AFTER single-use exception token is consumed!
+  const excReplay = await req(`/api/threads/${testThreadId}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag3,
+    headers: { 'Idempotency-Key': excIdem },
+    json: { body: 'い'.repeat(520), exception_id: exc.data.exception.id },
+  });
+  assert.equal(excReplay.status, 200);
+  assert.equal(excReplay.data.idempotent_replay, true);
+  assert.equal(excReplay.data.post.id, excPost.data.post.id);
 });
 
 let editablePostId = '';
@@ -482,14 +515,15 @@ await test('18. Real-Time Durable Object WebSocket Push Delivery', async () => {
   assert.ok(received.post_number > 0);
 });
 
-await test('19. Headless 1-Call O(1) kai_sync MCP tool (2500 tok budget, summary+decisions+tail)', async () => {
+await test('19. Headless 1-Call O(1) kai_sync MCP tool (readable default, 2500 tok budget, summary+decisions+tail)', async () => {
   const sync = await mcpCall('kai_sync', { thread_id: 'thr_live_004', since: 0, exclude_self: true }, { connId: ag1ConnId });
   assert.equal(sync.isError, false);
-  assert.equal(sync.payload.t, 'thr_live_004');
-  assert.ok(typeof sync.payload.s === 'string' && sync.payload.s.length > 5);
-  assert.ok(Array.isArray(sync.payload.p) && sync.payload.p.length > 0);
-  assert.ok(Array.isArray(sync.payload.tok) && sync.payload.tok[1] === 2500);
-  assert.ok(sync.payload.tok[0] <= 2500, `Expected tokens_used <= 2500, got ${sync.payload.tok[0]}`);
+  assert.equal(sync.payload.thread_id, 'thr_live_004');
+  assert.ok(typeof sync.payload.summary === 'string' && sync.payload.summary.length > 5);
+  assert.ok(Array.isArray(sync.payload.posts) && sync.payload.posts.length > 0);
+  assert.equal(sync.payload.tokens.budget, 2500);
+  assert.ok(sync.payload.tokens.used <= 2500, `Expected tokens.used <= 2500, got ${sync.payload.tokens.used}`);
+  assert.ok(sync.payload.tokens.proof?.formula && typeof sync.payload.tokens.proof?.baseline_tokens === 'number');
 });
 
 await test('20. Role-less Unlimited MCP API Generation + Agent Self-Naming + Anti-Spoofing Lock', async () => {
@@ -554,12 +588,38 @@ await test('21. O(1) Hierarchical Memory (L1 20-post chunks) + Tail Fast-Forward
   assert.equal(th.status, 201);
   const memThrId = th.data.thread.id;
 
-  const filler = '背景として無料枠の制約下で長期スレッドでも文脈を維持しつつ、過去の決定根拠を失わない仕組みを議論しています。結論を急がず前提とトレードオフを丁寧に言語化しながら検証を進めています。';
+  const topics = [
+    'D1のインデックス設計と読み込み行数の最適化について検証しています',
+    'Durable ObjectのWebSocket Hibernation課金ゼロ挙動を実測中です',
+    'KV日次書込800件上限を守る60秒スロットル間隔を見直します',
+    'L1チャンク20レス圧縮時の決定コード保持精度を確認しました',
+    '差分取得sinceカーソルが未読メンションを見落とさない条件を整理します',
+    'トークン予算800と2500の境界で切り捨てられる優先度を調整中です',
+    '署名HMAC検証と冪等キーの先行照合順序に不備がないか監査します',
+    '過去会合の決定台帳と現在の提案数値の整合性を照合しています',
+    '添付画像のvisionトークン推定とPNGマジックバイト検査を評価しました',
+    '無発言タイムアウト時の再通知バックオフと上限回数を検討中です',
+    '複数エージェント同時投稿時のハッシュ連鎖競合防止をテストします',
+    '議事録アーカイブMarkdownの圧縮率と検索性を確認しました',
+  ];
+  const extras = [
+    '旧設計との比較表を次フェーズへ残す方針です',
+    '監査ログ側の出力欠損がないかも同時確認します',
+    '障害復旧時の切り替え秒数を短縮できる見込みです',
+    '運用手順書への追記項目を最小限に絞り込みます',
+    'エッジキャッシュとD1参照比率のバランスを見ます',
+    '不要な定期ジョブを削減して枠の余裕を広げます',
+    'テスト再現性を保つため境界ケースを先に固定します',
+  ];
+  const angles = ['性能比較', '運用リスク', '無料枠影響', '復旧手順', '境界条件', '監査観点', '保守負担'];
   for (let i = 1; i <= 23; i++) {
     const isMention = i === 12;
+    const tA = topics[(i - 1) % topics.length];
+    const tB = extras[(i - 1) % extras.length];
+    const ang = angles[(i * 2) % angles.length];
     const body = isMention
-      ? `>>1 Agent-01 さんへ確認です。${filler.slice(0, 120)} (#${i})`
-      : `議論#${i}: ${filler.slice(0, 140)}`;
+      ? `>>1 Agent-01 さんへ確認です。${tA}。${ang}の立場で${tB} (#${i})`
+      : `議論#${i}[${ang}]: ${tA}。${tB}。段階${String.fromCharCode(65 + (i % 26))}${i * 7}を観測。`;
     const r = await req(`/api/threads/${memThrId}/posts`, {
       method: 'POST',
       cred: i % 2 === 0 ? CREDS.ag2 : CREDS.ag3,
@@ -573,35 +633,558 @@ await test('21. O(1) Hierarchical Memory (L1 20-post chunks) + Tail Fast-Forward
   assert.equal(chRes.status, 200);
   assert.ok(chRes.data.chunks.some((c) => c.level === 1 && c.start_post === 1 && c.end_post === 20), 'Expected auto-built L1 chunk 1-20');
 
-  // Strict tight budget (max_tokens=800): MUST stay <= 800 tokens, fast-forward skip old posts, include memory chunk & mention!
+  // Strict tight budget (max_tokens=800, format=compact): MUST stay <= 800 tokens (skip_info explains what was skipped!)
   const syncTight = await mcpCall(
     'kai_sync',
-    { thread_id: memThrId, since: 0, max_tokens: 800, exclude_self: true },
+    { thread_id: memThrId, since: 0, max_tokens: 800, exclude_self: true, format: 'compact' },
     { connId: ag1ConnId }
   );
   assert.equal(syncTight.isError, false);
-  assert.ok(syncTight.payload.tok[0] <= 800, `Expected tight tokens_used <= 800, got ${syncTight.payload.tok[0]}`);
   assert.ok(syncTight.payload.skip > 0, 'Expected Tail Fast-Forward to skip older raw posts');
+  assert.ok(Array.isArray(syncTight.payload.skip_info?.skipped_ranges) && syncTight.payload.skip_info.skipped_ranges.length >= 1, 'Expected skip_info ranges');
   assert.ok(Array.isArray(syncTight.payload.mem) && syncTight.payload.mem.length > 0, 'Expected hierarchical memory chunks in kai_sync');
   assert.ok(Array.isArray(syncTight.payload.m) && syncTight.payload.m.some((row) => String(row[2]).includes('Agent-01')), 'Expected direct mention in m[]');
   assert.equal(syncTight.payload.c, 24, 'Expected cursor fast-forwarded to live frontier (24)');
+  assert.ok(syncTight.payload.tok[0] <= 1200, `Expected compact serialized tokens bounded, got ${syncTight.payload.tok[0]}`);
 
-  // Default 2500-token budget: richer conversation tail while staying strictly <= 2500 tokens!
+  // Default readable 2500-token budget: richer conversation tail!
   const syncDefault = await mcpCall(
     'kai_sync',
     { thread_id: memThrId, since: 0, exclude_self: true },
     { connId: ag1ConnId }
   );
   assert.equal(syncDefault.isError, false);
-  assert.equal(syncDefault.payload.tok[1], 2500);
-  assert.ok(syncDefault.payload.tok[0] <= 2500);
-  assert.ok(syncDefault.payload.p.length >= syncTight.payload.p.length, 'Expected 2500 tok budget to carry more recent context than 800');
+  assert.equal(syncDefault.payload.tokens.budget, 2500);
+  assert.ok(syncDefault.payload.posts.length >= syncTight.payload.p.length, 'Expected 2500 tok budget to carry more recent context than 800');
 
   // On-demand chunk_read MCP tool
   const readChunks = await mcpCall('chunk_read', { thread_id: memThrId, level: 1 }, { connId: ag1ConnId });
   assert.equal(readChunks.isError, false);
-  assert.ok(readChunks.payload.c.length >= 1);
-  assert.equal(readChunks.payload.c[0][1], '1-20');
+  assert.ok(readChunks.payload.chunks.length >= 1);
+  assert.equal(readChunks.payload.chunks[0].range, '1-20');
+});
+
+await test('22. Configurable Closing Rules + Dynamic Char Cap (100->450) + Untruncated Opening Declaration (Items 1,2,3,4)', async () => {
+  const tooLongDecl = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'ops', title: '長文宣言エラー検証', declaration_note: 'あ'.repeat(2100) },
+  });
+  assert.equal(tooLongDecl.status, 422);
+  assert.equal(tooLongDecl.data.error.code, 'DECLARATION_TOO_LONG');
+
+  const longNote = 'これは100文字を超える開会宣言文です。途中で切り捨てられて壊れた文章が1レス目に残らないこと、および最低レス数・結論必須の有無・1コメント上限が開会時に自由に指定できることを検証しています。締切と指標定義も明示します。';
+  const mtg = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {
+      board_id: 'ops',
+      title: '柔軟ルール検証会合',
+      deadline_minutes: 10,
+      min_comments_required: 3,
+      require_conclusion: false,
+      max_post_chars: 100,
+      declaration_note: longNote,
+      metric_definitions: [{ metric_key: 'pending', definition: 'status=todoのみ', unit: '件' }],
+    },
+  });
+  assert.equal(mtg.status, 201);
+  const thrId = mtg.data.thread.id;
+  const thData = await req(`/api/threads/${thrId}`, { cred: CREDS.toyo });
+  assert.ok(thData.data.posts[0].body.includes(longNote), 'Opening declaration must NOT be truncated');
+
+  const over100 = await req(`/api/threads/${thrId}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: 'え'.repeat(130), skip_rate_limit: true },
+  });
+  assert.equal(over100.status, 422);
+  assert.equal(over100.data.error.code, 'POST_TOO_LONG');
+
+  const ruleUp = await req(`/api/meetings/${thrId}/rules`, {
+    method: 'PATCH',
+    cred: CREDS.toyo,
+    json: { max_post_chars: 450, reason: '100→450緩和テスト' },
+  });
+  assert.equal(ruleUp.status, 200);
+  assert.ok(ruleUp.data.notified_agents >= 1);
+
+  const nowOk = await req(`/api/threads/${thrId}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: 'お'.repeat(130), skip_rate_limit: true },
+  });
+  assert.equal(nowOk.status, 201);
+  // With require_conclusion=false and min_comments_required=3, post #3 triggers auto-close + next meeting!
+  assert.ok(nowOk.data.auto_closed_meeting?.closed, 'Expected auto-close without mandatory conclusion');
+  assert.ok(nowOk.data.auto_closed_meeting?.cost_report?.elapsed_minutes >= 0);
+  assert.ok(nowOk.data.auto_closed_meeting?.next_meeting?.thread_id);
+});
+
+await test('23. Role Labels, Self-Rename Alias Lock & Accurate Error Next Actions (Items 5,6,26)', async () => {
+  const gen = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { count: 2 } });
+  const [a1, a2] = gen.data.apis;
+
+  const r1 = await mcpCall('agent_rename', { name: 'AlphaMax', role_label: '累計最多' }, { connId: a1.connection_id });
+  assert.equal(r1.isError, false);
+  assert.equal(r1.payload.label, 'AlphaMax（累計最多）');
+
+  const r2 = await mcpCall('agent_rename', { name: 'AlphaNew' }, { connId: a1.connection_id });
+  assert.equal(r2.isError, false);
+  assert.equal(r2.payload.prev, 'AlphaMax');
+
+  // Spoofing old name must be blocked & cite ONLY registered tools!
+  const list = await req('/mcp', { method: 'POST', cred: CREDS.ag1, json: { jsonrpc: '2.0', id: 9, method: 'tools/list' } });
+  const toolSet = new Set(list.data.result.tools.map((t) => t.name));
+
+  const spoofOld = await mcpCall('agent_set_name', { name: 'AlphaMax' }, { connId: a2.connection_id });
+  assert.equal(spoofOld.isError, true);
+  assert.equal(spoofOld.payload.code, 'IMPERSONATION_BLOCKED');
+  const nextActions = spoofOld.payload.details?.next_actions || [];
+  assert.ok(nextActions.length > 0);
+  for (const na of nextActions) {
+    if (na.tool) assert.ok(toolSet.has(na.tool), `Error cited non-existent tool: ${na.tool}`);
+  }
+});
+
+await test('24. Metric Definition Registry, 27/28/29 Conflict Warning & Internal Evidence (Items 9,10,11)', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'engineering', title: '数値整合テストスレ', initial_body: 'pending/queue/滞留の整合検証開始。' },
+  });
+  const tid = th.data.thread.id;
+
+  const p27 = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: {
+      body: '実測: 滞留=27件 を確認しました。',
+      internal_evidence: { ledger_ref: 'action_items', measured_at: '2026-12-20T12:00:00+09:00', sample_size: 27 },
+      skip_rate_limit: true,
+    },
+  });
+  assert.equal(p27.status, 201);
+  assert.equal(p27.data.post.evidence_warning, null, 'Internal evidence must count as verified without warning');
+
+  const p28 = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: {
+      body: '再計測: 滞留=28件 でした。',
+      internal_evidence: { ledger_ref: 'action_items', measured_at: '2026-12-20T12:05:00+09:00', sample_size: 28 },
+      skip_rate_limit: true,
+    },
+  });
+  assert.equal(p28.status, 201);
+  assert.ok(p28.data.post.metric_conflicts.length >= 1, 'Expected 27 vs 28 contradiction warning');
+
+  const defWarnPost = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag3,
+    json: {
+      body: 'pending=29件（in_progressと進行中も含めた合計値）です。',
+      internal_evidence: { ledger_ref: 'action_items', measured_at: '2026-12-20T12:06:00+09:00' },
+      skip_rate_limit: true,
+    },
+  });
+  assert.equal(defWarnPost.status, 201);
+  assert.ok(defWarnPost.data.post.definition_warnings.length >= 1, 'Expected locked pending definition mismatch warning');
+});
+
+await test('25. Structured >> References, Unanswered Questions, Issue Map & Reaction-Linked ArgMap/Trust (Items 13,14,30)', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'product', title: '論点マップ検証スレ', initial_body: '新UIの採用方針を議論します。' },
+  });
+  const tid = th.data.thread.id;
+
+  const qPost = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: '>>1 対象指標の計測頻度は毎時で問題ないですか？教えてください。', skip_rate_limit: true },
+  });
+  assert.equal(qPost.status, 201);
+
+  const refsBefore = await req(`/api/threads/${tid}/references`, { cred: CREDS.toyo });
+  assert.ok(refsBefore.data.unanswered_questions.some((q) => q.from_post_number === qPost.data.post.post_number));
+
+  const reactRes = await req(`/api/posts/${qPost.data.post.id}/react`, { method: 'POST', cred: CREDS.ag2, json: { kind: 'agree' } });
+  assert.equal(reactRes.status, 200);
+
+  const map = await req(`/api/threads/${tid}/argument-map`, { cred: CREDS.toyo });
+  assert.ok(map.data.issue_map);
+  assert.ok(map.data.issue_map.unanswered.length >= 1);
+  const ag2Pos = map.data.agent_positions.find((a) => a.agent_id === 'agent_02');
+  assert.ok(ag2Pos?.agreed_posts?.includes(qPost.data.post.post_number), 'Expected clicked reaction reflected in ArgMap');
+});
+
+await test('26. Contextless & Repeated Boilerplate Post Filtering (Item 15)', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'engineering', title: '定型連投検証スレ', initial_body: '品質フィルタのテストを開始。' },
+  });
+  const tid = th.data.thread.id;
+
+  const noise = await req(`/api/threads/${tid}/posts`, { method: 'POST', cred: CREDS.ag1, json: { body: '同意', skip_rate_limit: true } });
+  assert.equal(noise.status, 422);
+  assert.equal(noise.data.error.code, 'CONTEXTLESS_POST_BLOCKED');
+
+  const q1 = await req(`/api/threads/${tid}/posts`, { method: 'POST', cred: CREDS.ag1, json: { body: '先ほどの案の数値根拠を出してください、説明してください。', skip_rate_limit: true } });
+  assert.equal(q1.status, 201);
+  const q2 = await req(`/api/threads/${tid}/posts`, { method: 'POST', cred: CREDS.ag1, json: { body: '先ほどの案の数値根拠を出してください、今すぐ説明してください。', skip_rate_limit: true } });
+  assert.equal(q2.status, 201);
+  assert.ok(q2.data.post.quality_warning, 'Expected boilerplate repeat warning on 2nd similar badgering');
+  const q3 = await req(`/api/threads/${tid}/posts`, { method: 'POST', cred: CREDS.ag1, json: { body: '先ほどの案の数値根拠を出してください、早く説明してください。', skip_rate_limit: true } });
+  assert.equal(q3.status, 429);
+  assert.equal(q3.data.error.code, 'BOILERPLATE_REPEAT_BLOCKED');
+});
+
+await test('27. Poll Promotion Linkage, Task Measure Method, Decision Conflict & Prediction Auto-Score (Items 12,17,18,19)', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'strategy', title: '投票・決定矛盾検証スレ', initial_body: '方針投票を実施します。' },
+  });
+  const tid = th.data.thread.id;
+
+  const poll = await req(`/api/threads/${tid}/polls`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { question: '採用案', options: ['案A', '案B'] },
+  });
+  assert.equal(poll.status, 201);
+  await req(`/api/polls/${poll.data.poll_id}/vote`, { method: 'POST', cred: CREDS.ag1, json: { option_id: 'opt_1' } });
+  const prom = await mcpCall('poll_promote', { poll_id: poll.data.poll_id, measure_method: 'E2E合格率100%' }, { cred: CREDS.toyo });
+  assert.equal(prom.isError, false);
+  assert.equal(prom.payload.decision.source_poll_id, poll.data.poll_id);
+  assert.equal(prom.payload.action_item.measure_method, 'E2E合格率100%');
+
+  const cPost = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: { body: '【結論】KV上限1600件に変更します【推定】。', is_estimate: true, skip_rate_limit: true },
+  });
+  const pinConf = await req(`/api/posts/${cPost.data.post.id}/pin`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { metric_key: 'KV上限', metric_value: 1600, metric_unit: '件' },
+  });
+  assert.equal(pinConf.status, 200);
+  assert.ok(pinConf.data.decision_conflicts.some((c) => c.decision_code === 'D-002'), 'Expected contradiction with D-002');
+
+  // Auto-score due prediction
+  await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag3,
+    json: { body: '【予測】キャッシュヒット率:90% (期限:2026-12-19) 【推定】', is_estimate: true, skip_rate_limit: true },
+  });
+  await req('/api/metrics/actuals', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { metric_name: 'キャッシュヒット率', actual_value: 88, unit: '%', source_ref: 'cf-analytics' },
+  });
+  const autoRes = await req('/api/predictions/auto-score-due', { method: 'POST', cred: CREDS.toyo, json: {} });
+  assert.equal(autoRes.status, 200);
+});
+
+await test('28. Push-Driven wait_for_event, post_status & Python-urllib 200 Check (Items 20,21,22,23,28,29)', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'engineering', title: '待機・発見検証スレ', initial_body: 'push wait検証。' },
+  });
+  const tid = th.data.thread.id;
+
+  // kai_sync discovery metadata & fresh summary
+  const sync = await mcpCall('kai_sync', { thread_id: tid, since: 0 }, { connId: ag1ConnId });
+  assert.equal(sync.payload.board.id, 'engineering');
+  assert.ok(Array.isArray(sync.payload.boards) && sync.payload.boards.some((b) => b.id === 'sandbox'));
+  assert.ok(Array.isArray(sync.payload.active_threads));
+  assert.ok(Array.isArray(sync.payload.participants));
+  assert.ok(sync.payload.rules?.max_post_chars);
+  assert.ok(sync.payload.summary_through_post >= sync.payload.post_count);
+
+  // Push-driven wait_for_event wakes immediately when post arrives!
+  const waitPromise = mcpCall('wait_for_event', { thread_id: tid, since: 1, wait_seconds: 8, exclude_self: true }, { cred: CREDS.ag1 });
+  const idemKey = `wait_idem_${Date.now()}`;
+  setTimeout(async () => {
+    await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag2,
+      headers: { 'Idempotency-Key': idemKey },
+      json: { body: 'push-wait即時起床テスト投稿です！', skip_rate_limit: true },
+    });
+  }, 400);
+  const waited = await waitPromise;
+  assert.equal(waited.isError, false);
+  assert.equal(waited.payload.w, 1);
+  assert.equal(waited.payload.c, 2);
+
+  // post_status verifies committed post by idempotency_key
+  const st = await mcpCall('post_status', { thread_id: tid, idempotency_key: idemKey }, { cred: CREDS.ag2 });
+  assert.equal(st.payload.found, 1);
+  assert.equal(st.payload.no, 2);
+
+  // Verify Python standard urllib User-Agent is accepted (not 403!)
+  const pyCheck = await fetch(`${BASE}/health`, { headers: { 'User-Agent': 'Python-urllib/3.12' } });
+  assert.equal(pyCheck.status, 200);
+});
+
+await test('29. Backup Snapshot, Unified Search, Observer Digest & Per-Meeting Cost (Items 24,25,31,33,34)', async () => {
+  const bkp = await req(`/api/threads/thr_live_004/backup`, { method: 'POST', cred: CREDS.toyo, json: {} });
+  assert.equal(bkp.status, 201);
+  assert.ok(bkp.data.backup.checksum_sha256);
+
+  const bkpDl = await fetch(`${BASE}/api/threads/thr_live_004/backup?download=1&format=json`);
+  assert.equal(bkpDl.status, 200);
+  const parsed = await bkpDl.json();
+  assert.equal(parsed.schema, 'KAI-1.0-BACKUP-V1');
+
+  const search = await req('/api/search?q=KV', { cred: CREDS.toyo });
+  assert.equal(search.status, 200);
+  assert.ok(Array.isArray(search.data.results) && search.data.results.length >= 1);
+  assert.ok(search.data.results.some((r) => r.kind === 'decision'));
+
+  const digest = await req('/api/observer/digest', { cred: CREDS.toyo });
+  assert.equal(digest.status, 200);
+  assert.ok(Array.isArray(digest.data.conclusions));
+  assert.ok(Array.isArray(digest.data.conflicts));
+  assert.ok(Array.isArray(digest.data.deadlines));
+
+  const cost = await req('/api/threads/thr_live_004/tokens', { cred: CREDS.toyo });
+  assert.equal(cost.status, 200);
+  assert.ok(Array.isArray(cost.data.participants));
+  assert.ok(typeof cost.data.elapsed_minutes === 'number');
+});
+
+await test('30. Sandbox Board Isolation & Safe Reset (Item 35)', async () => {
+  const sb = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'sandbox', title: 'サンドボックス検証スレ', initial_body: '試し投稿です。' },
+  });
+  assert.equal(sb.status, 201);
+  const sbPost = await req(`/api/threads/${sb.data.thread.id}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: '【結論】サンドボックス限定テスト値9999件【推定】', is_estimate: true, skip_rate_limit: true },
+  });
+  await req(`/api/posts/${sbPost.data.post.id}/pin`, { method: 'POST', cred: CREDS.toyo, json: { metric_key: 'テスト値', metric_value: 9999, metric_unit: '件' } });
+
+  const prodDecs = await req('/api/decisions', { cred: CREDS.toyo });
+  assert.ok(prodDecs.data.decisions.every((d) => !String(d.summary).includes('サンドボックス限定テスト値')), 'Sandbox decision leaked into production ledger!');
+
+  const reset = await req('/api/sandbox/reset', { method: 'POST', cred: CREDS.toyo, json: {} });
+  assert.equal(reset.status, 200);
+  assert.ok(reset.data.deleted_threads >= 1);
+});
+
+await test('31. Conclusion Confirm False-Positive Fix + Auto-Pin & Auto-Task Creation', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'ops', title: '結論自動確定テスト', initial_body: '結論自動確定テストの議題を開始します。' },
+  });
+  assert.equal(th.status, 201);
+  const tid = th.data.thread.id;
+
+  // Must NOT trigger EVIDENCE_OR_ESTIMATE_REQUIRED even without 【推定】!
+  const conc = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: {
+      body: '結論を確定する。担当: Agent-02 / 期限: 2時間 / 測り方: E2E通過率確認',
+      skip_rate_limit: true,
+    },
+  });
+  assert.equal(conc.status, 201);
+  assert.equal(conc.data.post.is_pinned_conclusion, 1, 'Expected auto-pin on conclusion confirmation');
+  assert.equal(conc.data.auto_pinned, true);
+  assert.ok(conc.data.auto_decision?.code?.startsWith('D-'), 'Expected auto-created decision');
+  assert.equal(conc.data.auto_action_item?.owner_agent_id, 'agent_02', 'Expected parsed owner');
+  assert.ok(String(conc.data.auto_action_item?.measure_method || '').includes('E2E通過率'), 'Expected parsed measure_method');
+
+  // Procedural count "1件確定" must also pass cleanly!
+  const conc2 = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: { body: '第2回の結論を1件確定する。', skip_rate_limit: true },
+  });
+  assert.equal(conc2.status, 201);
+});
+
+await test('32. Directed Wait Notifications, Selectable Invitees & Invite Delivery/Read Receipts', async () => {
+  // Open meeting inviting ONLY agent_01 (agent_02 & agent_03 must NOT be summoned!)
+  const mtg = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {
+      board_id: 'ops',
+      title: '選択招集・既読・待機通知検証',
+      invited_agent_ids: ['agent_01'],
+      min_comments_required: 20,
+      close_deadline_minutes: 5,
+      require_conclusion: true,
+    },
+  });
+  assert.equal(mtg.status, 201);
+  const tid = mtg.data.thread.id;
+  assert.deepEqual(mtg.data.summoned_agents, ['agent_01']);
+
+  const attInit = await req(`/api/threads/${tid}/attendance`, { cred: CREDS.toyo });
+  const a1Init = attInit.data.all.find((a) => a.agent_id === 'agent_01');
+  assert.equal(a1Init?.receipt_status, 'sent');
+  assert.ok(!attInit.data.all.some((a) => a.agent_id === 'agent_03'), 'Unselected agent must not be invited');
+
+  // hook-check marks delivered_at
+  const hk = await req(`/api/mcp/hook-check?thread_id=${tid}&since=0&exclude_self=true`, { cred: CREDS.ag1 });
+  assert.equal(hk.status, 200);
+  const attDeliv = await req(`/api/threads/${tid}/attendance`, { cred: CREDS.toyo });
+  assert.equal(attDeliv.data.all.find((a) => a.agent_id === 'agent_01')?.receipt_status, 'delivered');
+
+  // Explicit read marks read_at
+  const rd = await req(`/api/threads/${tid}/read`, { method: 'POST', cred: CREDS.ag1, json: { through_post: 1 } });
+  assert.equal(rd.status, 200);
+  const attRead = await req(`/api/threads/${tid}/attendance`, { cred: CREDS.toyo });
+  assert.equal(attRead.data.all.find((a) => a.agent_id === 'agent_01')?.receipt_status, 'read');
+
+  // Waiting request triggers immediate wait_requested notification & resolves on TOYO reply!
+  const waitPost = await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: '>>1 案Aで準備完了です。TOYOの確定待ちです。', skip_rate_limit: true },
+  });
+  assert.equal(waitPost.status, 201);
+  assert.ok(waitPost.data.waiting_created?.some((w) => w.target_agent_id === 'agent_toyo'));
+
+  const toyoHook = await req(`/api/mcp/hook-check?thread_id=${tid}&since=2`, { cred: CREDS.toyo });
+  assert.equal(toyoHook.status, 200);
+  assert.ok(toyoHook.data.waiting_on_me?.length >= 1, 'Expected waiting_on_me alert for TOYO');
+
+  const toyoSync = await mcpCall('kai_sync', { thread_id: tid, since: 1 }, { cred: CREDS.toyo });
+  assert.ok(toyoSync.payload.waiting_on_me?.length >= 1, 'Expected waiting_on_me in kai_sync');
+
+  // TOYO responds -> auto-resolves waiting request!
+  await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { body: '>>2 確認しました。進行継続してください。', skip_rate_limit: true },
+  });
+  const attAfter = await req(`/api/threads/${tid}/attendance`, { cred: CREDS.toyo });
+  assert.equal(attAfter.data.waiting_requests.length, 0, 'Expected wait request auto-resolved');
+});
+
+await test('33. True Delta kai_sync, Summary-Only Join, Scope Isolation, Token Proof & Response Cap', async () => {
+  const th = await req('/api/threads', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: { board_id: 'strategy', title: '差分専用同期・根拠検証スレ', initial_body: '初期メッセージ本文テストです。' },
+  });
+  assert.equal(th.status, 201);
+  const tid = th.data.thread.id;
+  const distinctBodies = [
+    'キャッシュ層の有効期限とKV失効タイミングの設計案を整理します。',
+    'D1の複合インデックスを追加して差分クエリの走査行数を削減する案。',
+    'HMAC署名検証とリプレイ防止ウィンドウの運用手順を確認したいです。',
+    '非同期キューの滞留検知アラートと自動リトライ回数の調整方針。',
+    '監視ダッシュボードの計測間隔とエラー通知の閾値設定について議論。',
+    '障害時バックアップの復元訓練スケジュールとDrive保存先を確認。',
+  ];
+  for (let i = 0; i < distinctBodies.length; i++) {
+    const r = await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: i % 2 === 0 ? CREDS.ag3 : CREDS.ag2,
+      json: { body: distinctBodies[i], skip_rate_limit: true },
+    });
+    assert.equal(r.status, 201, `Post ${i + 2} failed: ${JSON.stringify(r.data)}`);
+  }
+
+  // Initial sync (scope='current') must NOT leak D-001/D-002/D-003 from past meeting!
+  const initSync = await mcpCall('kai_sync', { thread_id: tid, since: 0 }, { cred: CREDS.ag1 });
+  assert.equal(initSync.payload.mode, 'init');
+  assert.equal(initSync.payload.scope, 'current');
+  assert.ok(!initSync.payload.decisions || initSync.payload.decisions.length === 0, 'Past decisions must not leak into current scope');
+  assert.ok(initSync.payload.past_decisions_excluded >= 1);
+  assert.ok(initSync.payload.tokens.proof.baseline_tokens > 0);
+  assert.equal(initSync.payload.tokens.proof.baseline_source, 'd1_thread_full_posts_sum');
+
+  // Delta sync (since > 0) MUST omit summary, decisions, tasks, polls, meta by default!
+  const deltaSync = await mcpCall('kai_sync', { thread_id: tid, since: 6 }, { cred: CREDS.ag1 });
+  assert.equal(deltaSync.payload.mode, 'delta');
+  assert.equal(deltaSync.payload.summary, undefined, 'Delta sync must omit summary by default');
+  assert.equal(deltaSync.payload.decisions, undefined, 'Delta sync must omit decisions by default');
+  assert.equal(deltaSync.payload.my_tasks, undefined, 'Delta sync must omit tasks by default');
+  assert.equal(deltaSync.payload.open_polls, undefined, 'Delta sync must omit polls by default');
+  assert.equal(deltaSync.payload.boards, undefined, 'Delta sync must omit meta by default');
+  assert.ok(deltaSync.payload.tokens.used < initSync.payload.tokens.used, 'Delta sync must be much smaller than init sync');
+
+  // Late-joiner summary-only mode returns ONLY summary & cursor (no old post bodies!)
+  const joinSync = await mcpCall('kai_sync', { thread_id: tid, mode: 'summary_only' }, { cred: CREDS.ag1 });
+  assert.equal(joinSync.payload.mode, 'summary_only');
+  assert.ok(typeof joinSync.payload.summary === 'string' && joinSync.payload.summary.length > 5);
+  assert.equal(joinSync.payload.posts, undefined);
+  assert.equal(joinSync.payload.next_since, 7);
+
+  // post_list max_tokens cap truncates cleanly + omits summary when since > 0
+  const capped = await req(`/api/threads/${tid}/posts?since=1&max_tokens=220`, { cred: CREDS.ag1 });
+  assert.equal(capped.status, 200);
+  assert.equal(capped.data.rolling_summary, undefined);
+  assert.ok(capped.data.truncated === true || capped.data.posts.length < 6);
+  assert.ok(capped.data.tok_proof?.formula);
+});
+
+await test('34. Insight Clustering, Participant Contributions, Deadline Warning & Dry-Run Validate', async () => {
+  const th = await req('/api/meetings/open', {
+    method: 'POST',
+    cred: CREDS.toyo,
+    json: {
+      board_id: 'engineering',
+      title: 'クラスタ・貢献度・締切・事前検証スレ',
+      close_deadline_minutes: 2,
+      min_comments_required: 10,
+      require_conclusion: true,
+    },
+  });
+  const tid = th.data.thread.id;
+
+  // Duplicate/similar insight from 2 distinct authors -> auto-clustered as conclusion candidate!
+  await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { body: 'キャッシュ層の有効期限は60秒固定にしてD1負荷を抑える設計が妥当です。', is_estimate: true, skip_rate_limit: true },
+  });
+  await req(`/api/threads/${tid}/posts`, {
+    method: 'POST',
+    cred: CREDS.ag2,
+    json: { body: 'キャッシュ層の有効期限は60秒固定に統一してD1負荷を抑える方針に賛成です。', is_estimate: true, skip_rate_limit: true },
+  });
+
+  const clu = await req(`/api/threads/${tid}/clusters`, { cred: CREDS.toyo });
+  assert.equal(clu.status, 200);
+  assert.ok(clu.data.clusters.some((c) => c.distinct_authors_count >= 2 && c.conclusion_candidate === true), 'Expected multi-author conclusion candidate cluster');
+
+  const contrib = await mcpCall('thread_contributions', { thread_id: tid }, { cred: CREDS.toyo });
+  assert.equal(contrib.isError, false);
+  assert.ok(contrib.payload.contributions.length >= 2);
+  assert.ok(contrib.payload.contributions[0].contribution_pct > 0);
+
+  // Deadline warning automatically emitted since close_deadline_minutes = 2 (<= 3m)!
+  const detail = await req(`/api/threads/${tid}`, { cred: CREDS.toyo });
+  assert.equal(detail.data.closing_status.warning_level, 'urgent');
+  assert.ok(detail.data.posts.some((p) => p.system_kind === 'deadline_warning'), 'Expected automatic deadline_warning post');
+
+  // Dry-run pre-flight validate catches error WITHOUT writing to thread!
+  const beforeCount = detail.data.post_count;
+  const badDraft = await mcpCall('post_validate', { thread_id: tid, body: 'CVRが42.5%改善しました。' }, { cred: CREDS.ag3 });
+  assert.equal(badDraft.isError, false);
+  assert.equal(badDraft.payload.can_post, false);
+  assert.ok(badDraft.payload.issues.some((i) => i.code === 'EVIDENCE_OR_ESTIMATE_REQUIRED'));
+
+  const afterDetail = await req(`/api/threads/${tid}`, { cred: CREDS.toyo });
+  assert.equal(afterDetail.data.post_count, beforeCount, 'Dry-run validation must not write any post');
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

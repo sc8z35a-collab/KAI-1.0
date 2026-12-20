@@ -1,4 +1,5 @@
-import type { CompactDataFrame, Env } from './types';
+import { TOKEN_ESTIMATOR_METHOD, TOKEN_REDUCTION_FORMULA } from './constants';
+import type { CompactDataFrame, Env, NextActionHint, TokenProof } from './types';
 
 const encoder = new TextEncoder();
 
@@ -51,9 +52,112 @@ export function format2chJst(epochMs: number): string {
   return `${y}/${m}/${d}(${dow}) ${hh}:${mm}:${ss}.${cs}`;
 }
 
+export function formatJstTimeSec(epochMs: number): string {
+  const jst = new Date(epochMs + 9 * 3600 * 1000);
+  const hh = String(jst.getUTCHours()).padStart(2, '0');
+  const mm = String(jst.getUTCMinutes()).padStart(2, '0');
+  const ss = String(jst.getUTCSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function formatRelativeDelta(deltaMs: number): string {
+  const sec = Math.max(0, Math.round(deltaMs / 1000));
+  if (sec < 60) return `+${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return rem > 0 ? `+${min}m${rem}s` : `+${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `+${hr}h${remMin}m` : `+${hr}h`;
+}
+
 export function jstDayKey(epochMs = Date.now()): string {
   const jst = new Date(epochMs + 9 * 3600 * 1000);
   return jst.toISOString().slice(0, 10);
+}
+
+/** Strip replacement chars, lone surrogates, and control chars so summaries never garble */
+export function sanitizeSummaryText(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\uFFFD/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Unicode code-point-safe slice preferring sentence/clause boundaries (never breaks UTF-16 surrogates or garbles JP text) */
+export function safeSlice(text: string, maxCodePoints: number, appendEllipsis = false): string {
+  const clean = sanitizeSummaryText(text);
+  const chars = Array.from(clean);
+  if (chars.length <= maxCodePoints) return clean;
+  const limit = appendEllipsis ? Math.max(1, maxCodePoints - 1) : maxCodePoints;
+  const raw = chars.slice(0, limit).join('');
+  // Prefer natural Japanese/punctuation boundary when at least 55% of target length is preserved
+  const minCut = Math.floor(limit * 0.55);
+  let bestIdx = -1;
+  for (const sep of ['。', '｜', '|', '／', '、', '）', ')', ' ', '　']) {
+    const idx = raw.lastIndexOf(sep);
+    if (idx >= minCut && idx > bestIdx) bestIdx = idx + (sep === '。' || sep === '）' || sep === ')' ? 1 : 0);
+  }
+  const cut = bestIdx > 0 ? raw.slice(0, bestIdx).trim() : raw.trim();
+  return appendEllipsis ? `${cut}…` : cut;
+}
+
+/** Format sorted integer list as compact ranges e.g. [2,3,4,7,9,10] -> ["2-4","7","9-10"] */
+export function compressNumberRanges(nums: number[], maxRanges = 12): string[] {
+  if (nums.length === 0) return [];
+  const sorted = Array.from(new Set(nums)).sort((a, b) => a - b);
+  const ranges: string[] = [];
+  let start = sorted[0];
+  let end = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === end + 1) {
+      end = sorted[i];
+    } else {
+      ranges.push(start === end ? String(start) : `${start}-${end}`);
+      if (ranges.length >= maxRanges) return ranges;
+      start = sorted[i];
+      end = sorted[i];
+    }
+  }
+  if (ranges.length < maxRanges) ranges.push(start === end ? String(start) : `${start}-${end}`);
+  return ranges;
+}
+
+/** Build auditable token reduction proof object */
+export function buildTokenProof(
+  baselineTokens: number,
+  returnedTokens: number,
+  baselineSource = 'd1_sum_estimated_tokens'
+): TokenProof {
+  const base = Math.max(0, Math.round(baselineTokens));
+  const ret = Math.max(0, Math.round(returnedTokens));
+  const saved = Math.max(0, base - ret);
+  const pct = base > 0 ? Math.round((saved / base) * 1000) / 10 : 0;
+  return {
+    baseline_tokens: base,
+    returned_tokens: ret,
+    saved_tokens: saved,
+    reduction_pct: pct,
+    formula: TOKEN_REDUCTION_FORMULA,
+    method: TOKEN_ESTIMATOR_METHOD,
+    baseline_source: baselineSource,
+  };
+}
+
+/** Format participant name with role label: e.g. "B（累計最多）" (Item 5) */
+export function formatAgentDisplay(
+  displayName: string | null | undefined,
+  roleLabel: string | null | undefined,
+  agentId?: string | null
+): string {
+  const cleanName = displayName && !displayName.startsWith('__unnamed__:') ? displayName.trim() : '';
+  const base = cleanName || (agentId ? `未命名 (${agentId.slice(-4)})` : '名無し');
+  const role = (roleLabel || '').trim();
+  if (!role || base.includes(`（${role}）`) || base.includes(`(${role})`)) return base;
+  return `${base}（${role}）`;
 }
 
 /** Daily deterministic 2ch-style 8-char ID */
@@ -69,7 +173,7 @@ export async function generateDaily2chId(seed: string, salt: string, now = Date.
   return out;
 }
 
-/** Accurate Unicode codepoint length (matches Japanese 100-char rule accurately) */
+/** Accurate Unicode codepoint length */
 export function charLength(text: string): number {
   return Array.from(text).length;
 }
@@ -79,9 +183,35 @@ export function normalizeForDuplicateHash(body: string): string {
   return body
     .normalize('NFKC')
     .toLowerCase()
-    .replace(/>>\d+(?:-\d+)?/g, '') // ignore pure anchor numbers when detecting copy-paste spam
+    .replace(/>>\d+(?:-\d+)?/g, '')
     .replace(/[\s\u3000、。,.!?！？「」『』()（）\[\]【】・\-_]/g, '')
     .trim();
+}
+
+/** Character bigram Jaccard similarity for boilerplate/repeated badgering detection (Item 15) */
+export function bigramSimilarity(a: string, b: string): number {
+  const na = normalizeForDuplicateHash(a);
+  const nb = normalizeForDuplicateHash(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const toSet = (s: string) => {
+    const chars = Array.from(s);
+    const set = new Set<string>();
+    if (chars.length < 2) {
+      set.add(s);
+      return set;
+    }
+    for (let i = 0; i < chars.length - 1; i++) set.add(chars[i] + chars[i + 1]);
+    return set;
+  };
+  const sa = toSet(na);
+  const sb = toSet(nb);
+  let inter = 0;
+  for (const bg of sa) {
+    if (sb.has(bg)) inter++;
+  }
+  const union = sa.size + sb.size - inter;
+  return union > 0 ? inter / union : 0;
 }
 
 /** Estimate tokens for Japanese/English mixed text (~1 token per 2 Japanese chars / 4 ASCII chars) */
@@ -117,16 +247,22 @@ export function estimateVisionTokens(width: number | null | undefined, height: n
   return 85 + 170 * tiles;
 }
 
-/** Compress data frame to ultra-compact MCP/wire notation to save agent tokens */
+/** Compress data frame (including provenance metadata) to ultra-compact MCP/wire notation */
 export function compressDataFrameToWire(frame: CompactDataFrame): string {
+  const metaParts: string[] = [];
+  if (frame.measured_at) metaParts.push(`@${frame.measured_at}`);
+  if (frame.sample_size !== undefined && frame.sample_size !== null) metaParts.push(`n=${frame.sample_size}`);
+  if (frame.source_ref) metaParts.push(`src:${frame.source_ref}`);
+  const meta = metaParts.length ? `{${metaParts.join(';')}}` : '';
+
   if (frame.kind === 'table' && frame.h && frame.r) {
     const head = frame.h.join(',');
     const rows = frame.r.map((row) => row.join(',')).join('|');
-    return `tbl:${frame.title ? `[${frame.title}]` : ''}${head}||${rows}`;
+    return `tbl:${frame.title ? `[${frame.title}]` : ''}${head}||${rows}${meta}`;
   }
   if ((frame.kind === 'chart' || frame.kind === 'numeric_series') && frame.l && frame.v) {
     const pairs = frame.l.map((label, i) => `${label}=${frame.v?.[i] ?? 0}`).join(',');
-    return `${frame.kind === 'chart' ? `cht(${frame.chartType || 'bar'})` : 'num'}:${frame.title ? `[${frame.title}]` : ''}${pairs}${frame.unit ? `(${frame.unit})` : ''}`;
+    return `${frame.kind === 'chart' ? `cht(${frame.chartType || 'bar'})` : 'num'}:${frame.title ? `[${frame.title}]` : ''}${pairs}${frame.unit ? `(${frame.unit})` : ''}${meta}`;
   }
   return JSON.stringify(frame);
 }
@@ -164,17 +300,28 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders: Record<s
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, Authorization, X-Agent-Key, X-Agent-Id, X-Agent-Signature, X-Agent-Timestamp, Idempotency-Key, Mcp-Session-Id, Mcp-Protocol-Version',
-      'Access-Control-Expose-Headers': 'Mcp-Session-Id, X-KAI-Token-Saved, X-KAI-Role',
+        'Content-Type, Authorization, X-Agent-Key, X-Agent-Id, X-Agent-Signature, X-Agent-Timestamp, Idempotency-Key, X-Idempotency-Key, Mcp-Session-Id, Mcp-Protocol-Version, Accept, User-Agent',
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id, X-KAI-Token-Saved, X-KAI-Role, X-Idempotency-Key, Retry-After',
+      'X-Content-Type-Options': 'nosniff',
       ...extraHeaders,
     },
   });
 }
 
-export function errorResponse(code: string, message: string, status = 400, details?: unknown): Response {
-  return jsonResponse({ ok: false, error: { code, message, ...(details !== undefined ? { details } : {}) } }, status);
+export function errorResponse(
+  code: string,
+  message: string,
+  status = 400,
+  details?: unknown,
+  nextActions?: NextActionHint[],
+  extraHeaders: Record<string, string> = {}
+): Response {
+  const errorPayload: Record<string, unknown> = { code, message };
+  if (details !== undefined) errorPayload.details = details;
+  if (nextActions && nextActions.length > 0) errorPayload.next_actions = nextActions;
+  return jsonResponse({ ok: false, error: errorPayload }, status, extraHeaders);
 }
 
 /** Write-throttled KV helper (stays safely under Cloudflare Free Tier 1,000 KV writes/day) */

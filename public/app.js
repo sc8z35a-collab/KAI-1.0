@@ -19,10 +19,16 @@ const state = {
   activeAgentId: 'agent_toyo',
   observerMode: false,
   threadViewMode: 'stream',
+  sortAsc: true,
   inThreadFilter: '',
   pendingAttachment: null,
   activeExceptionId: null,
   activeExceptionChars: 450,
+  tokenMeterMode: 'meeting',
+  pendingIdemKey: null,
+  outbox: JSON.parse(localStorage.getItem('kai_outbox') || '[]'),
+  wsRetryMs: 1000,
+  hubRetryMs: 1000,
   threadWs: null,
   hubWs: null,
   replayFrames: [],
@@ -34,6 +40,24 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function saveOutbox() {
+  try { localStorage.setItem('kai_outbox', JSON.stringify(state.outbox)); } catch {}
+  renderOutboxBar();
+}
+
+function renderOutboxBar() {
+  const bar = $('outboxBar');
+  if (!bar) return;
+  bar.classList.toggle('hidden', state.outbox.length === 0);
+  $('outboxLabel').textContent = `未送信 ${state.outbox.length}件`;
+}
+
+function getCurrentMaxChars() {
+  return state.activeExceptionId
+    ? state.activeExceptionChars
+    : Number(state.threadData?.meeting?.max_post_chars ?? state.threadData?.thread?.max_post_chars ?? 450);
+}
 
 async function sha256Hex(str) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
@@ -59,37 +83,54 @@ function getActiveAgentCreds() {
 
 async function apiFetch(path, opts = {}) {
   const method = opts.method || 'GET';
-  const headers = { ...(opts.headers || {}) };
-  let bodyStr = '';
+  const maxRetries = opts.retries ?? (method === 'GET' || opts.headers?.['Idempotency-Key'] ? 3 : 1);
+  let lastErr;
 
-  if (opts.json !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    bodyStr = JSON.stringify(opts.json);
-  } else if (typeof opts.body === 'string') {
-    bodyStr = opts.body;
-  }
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const headers = { ...(opts.headers || {}) };
+    let bodyStr = '';
+    if (opts.json !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      bodyStr = JSON.stringify(opts.json);
+    } else if (typeof opts.body === 'string') {
+      bodyStr = opts.body;
+    }
 
-  const creds = opts.overrideCreds !== undefined ? opts.overrideCreds : getActiveAgentCreds();
-  if (creds?.demo_api_key) {
-    headers['X-Agent-Key'] = creds.demo_api_key;
-    if (creds.demo_hmac_secret && method !== 'GET' && !(opts.body instanceof FormData)) {
-      const ts = String(Math.floor(Date.now() / 1000));
-      const sig = await hmacSha256Hex(creds.demo_hmac_secret, `${ts}.${creds.id}.${await sha256Hex(bodyStr)}`);
-      headers['X-Agent-Timestamp'] = ts;
-      headers['X-Agent-Signature'] = `t=${ts},v1=${sig}`;
+    const creds = opts.overrideCreds !== undefined ? opts.overrideCreds : getActiveAgentCreds();
+    if (creds?.demo_api_key) {
+      headers['X-Agent-Key'] = creds.demo_api_key;
+      if (creds.demo_hmac_secret && method !== 'GET' && !(opts.body instanceof FormData)) {
+        const ts = String(Math.floor(Date.now() / 1000));
+        const sig = await hmacSha256Hex(creds.demo_hmac_secret, `${ts}.${creds.id}.${await sha256Hex(bodyStr)}`);
+        headers['X-Agent-Timestamp'] = ts;
+        headers['X-Agent-Signature'] = `t=${ts},v1=${sig}`;
+      }
+    }
+
+    try {
+      const res = await fetch(path, { method, headers, body: opts.json !== undefined ? bodyStr : opts.body });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries - 1) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+      if (res.status === 204) return { ok: true, status: 204 };
+      const data = await res.json().catch(() => ({ ok: false, error: { code: 'PARSE', message: `HTTP ${res.status}` } }));
+      if (!res.ok) {
+        const err = new Error(data?.error?.message || `HTTP ${res.status}`);
+        err.code = data?.error?.code || 'ERR';
+        err.status = res.status;
+        err.details = data?.error?.details;
+        err.next_actions = data?.error?.next_actions;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      if (err.status || attempt === maxRetries - 1) throw err;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
     }
   }
-
-  const res = await fetch(path, { method, headers, body: opts.json !== undefined ? bodyStr : opts.body });
-  if (res.status === 204) return { ok: true, status: 204 };
-  const data = await res.json().catch(() => ({ ok: false, error: { code: 'PARSE', message: `HTTP ${res.status}` } }));
-  if (!res.ok) {
-    const err = new Error(data?.error?.message || `HTTP ${res.status}`);
-    err.code = data?.error?.code || 'ERR';
-    err.status = res.status;
-    throw err;
-  }
-  return data;
+  throw lastErr;
 }
 
 function esc(s) {
@@ -158,10 +199,11 @@ async function init() {
 function renderIdentitySelector() {
   const sel = $('activeAgentSelect');
   sel.innerHTML = (state.mcpSetup?.accounts || [])
-    .map((a) => `<option value="${esc(a.id)}">${esc(a.display_name || `未命名 (${a.id.slice(-4)})`)}</option>`)
+    .map((a) => `<option value="${esc(a.id)}">${esc(a.formatted_name || a.display_name || `未命名 (${a.id.slice(-4)})`)}</option>`)
     .join('');
   sel.value = state.activeAgentId;
   syncComposerRoleLock();
+  renderOutboxBar();
 }
 
 function syncComposerRoleLock() {
@@ -174,7 +216,7 @@ function renderBoards() {
   $('boardList').innerHTML = state.boards
     .map(
       (b) => `<li class="board-item ${b.id === state.currentBoardId ? 'active' : ''}" data-board="${esc(b.id)}">
-        <span>${esc(b.name.replace(/板$/, ''))}</span>
+        <span>${esc(b.name.replace(/板$/, ''))}${Number(b.is_sandbox) === 1 ? '<span class="sandbox-badge">TEST</span>' : ''}</span>
         <span class="mono-muted">${b.thread_count || 0}</span>
       </li>`
     )
@@ -190,9 +232,10 @@ async function loadBoardThreads(boardId, autoSelect = false) {
     apiFetch(`/api/boards/${encodeURIComponent(boardId)}/tokens`),
   ]);
   state.threads = thrRes.threads || [];
+  state.boardTokens = tokRes;
   renderTagFilters();
   renderThreadList();
-  renderBoardTokenMeter(tokRes);
+  renderActiveTokenMeter();
   if (autoSelect && state.threads.length > 0) {
     const target = state.threads.find((t) => t.id === state.currentThreadId) || state.threads[0];
     await loadThread(target.id);
@@ -215,10 +258,11 @@ function renderThreadList() {
       : state.threads
           .map((t) => {
             const dotCls = t.status === 'closed' ? 'closed' : t.status === 'awaiting_conclusion' ? 'awaiting' : '';
+            const target = t.min_comments_required !== undefined && t.min_comments_required !== null ? t.min_comments_required : 100;
             return `<li class="thread-item ${t.id === state.currentThreadId ? 'active' : ''} ${t.parent_thread_id ? 'is-sub' : ''}" data-thread="${esc(t.id)}">
               <div class="thread-item-title">${t.parent_thread_id ? '↳ ' : ''}${esc(t.title)}</div>
               <div class="thread-item-foot">
-                <span><span class="status-dot ${dotCls}"></span>${t.post_count || 0}/${t.min_comments_required || 100}</span>
+                <span><span class="status-dot ${dotCls}"></span>${t.post_count || 0}${target > 0 ? `/${target}` : '件'}</span>
                 <span>${t.confirmed_conclusions_count ? `結論${t.confirmed_conclusions_count}` : ''}</span>
               </div>
             </li>`;
@@ -226,7 +270,30 @@ function renderThreadList() {
           .join('');
 }
 
-function renderBoardTokenMeter(tok) {
+function renderActiveTokenMeter() {
+  $('tokModeMeetingBtn')?.classList.toggle('active', state.tokenMeterMode === 'meeting');
+  $('tokModeBoardBtn')?.classList.toggle('active', state.tokenMeterMode === 'board');
+
+  if (state.tokenMeterMode === 'meeting' && state.threadData?.cost_report) {
+    const cr = state.threadData.cost_report;
+    const pill = $('boardSavingsPill');
+    pill.textContent = `-${cr.savings_pct ?? 0}%`;
+    pill.title = `計算式: ${cr.reduction_formula || '(baseline-used)/baseline*100'} | 基準全文: ${(cr.baseline_tokens || 0).toLocaleString()}tok / 消費: ${(cr.total_tokens_used || 0).toLocaleString()}tok`;
+    const list = cr.participants || [];
+    const maxTok = Math.max(...list.map((p) => p.tokens_used), 1);
+    $('boardTokenMeter').innerHTML =
+      `<div class="mono-muted" style="margin-bottom:4px">${cr.elapsed_minutes}分 · ${cr.total_tokens_used.toLocaleString()}/${(cr.baseline_tokens || 0).toLocaleString()}tok</div>` +
+      list.map((a) => {
+        const pct = Math.min(100, Math.round((a.tokens_used / maxTok) * 100));
+        return `<div>
+          <div class="token-row-top"><span>${esc(a.formatted_name)}</span><span class="mono-muted">${a.tokens_used.toLocaleString()}</span></div>
+          <div class="token-bar"><span style="width:${pct}%"></span></div>
+        </div>`;
+      }).join('');
+    return;
+  }
+
+  const tok = state.boardTokens || {};
   $('boardSavingsPill').textContent = `-${tok.savings_pct ?? 0}%`;
   const agents = tok.agents || [];
   const budget = tok.daily_budget_per_agent || 25000;
@@ -234,7 +301,7 @@ function renderBoardTokenMeter(tok) {
     .map((a) => {
       const pct = Math.min(100, Math.round((a.tokens_used / budget) * 100));
       return `<div>
-        <div class="token-row-top"><span>${esc(a.display_name)}</span><span class="mono-muted">${a.tokens_used.toLocaleString()}</span></div>
+        <div class="token-row-top"><span>${esc(a.formatted_name || a.display_name)}</span><span class="mono-muted">${a.tokens_used.toLocaleString()}</span></div>
         <div class="token-bar"><span style="width:${pct}%"></span></div>
       </div>`;
     })
@@ -253,13 +320,25 @@ async function loadThread(threadId) {
   state.threadData = data;
   state.posts = data.posts || [];
   state.attachments = data.attachments || {};
-  state.nextMeetingDeadlineAt = data.meeting?.next_meeting_deadline_at || data.meeting?.deadline_at || null;
+  state.nextMeetingDeadlineAt = data.meeting?.next_meeting_deadline_at || data.meeting?.close_deadline_at || data.meeting?.deadline_at || null;
 
   renderThreadHeader();
+  renderActiveTokenMeter();
   renderPolls();
   renderPostsArea();
   renderOpsDrawer();
+  updateCharCounter();
   connectThreadWs(threadId);
+}
+
+function updateCharCounter() {
+  const inp = $('postBodyInput');
+  const c = $('charCounter');
+  if (!inp || !c) return;
+  const len = Array.from(inp.value.trim()).length;
+  const cap = getCurrentMaxChars();
+  c.textContent = `${len}/${cap}`;
+  c.classList.toggle('over', len > cap);
 }
 
 async function fetchDeltaPosts() {
@@ -283,7 +362,7 @@ async function fetchDeltaPosts() {
 }
 
 function connectThreadWs(threadId) {
-  if (state.threadWs) { try { state.threadWs.close(); } catch {} }
+  if (state.threadWs) { state.threadWs._manualClose = true; try { state.threadWs.close(); } catch {} }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const creds = getActiveAgentCreds();
   const params = new URLSearchParams({
@@ -295,8 +374,18 @@ function connectThreadWs(threadId) {
   const ws = new WebSocket(`${proto}//${location.host}/ws/thread/${encodeURIComponent(threadId)}?${params}`);
   state.threadWs = ws;
 
-  ws.onopen = () => { $('wsDot').className = 'ws-dot live'; };
-  ws.onclose = () => { $('wsDot').className = 'ws-dot offline'; };
+  ws.onopen = () => {
+    $('wsDot').className = 'ws-dot live';
+    if (state.wsRetryMs > 1000) fetchDeltaPosts().catch(() => {});
+    state.wsRetryMs = 1000;
+  };
+  ws.onclose = () => {
+    $('wsDot').className = 'ws-dot offline';
+    if (ws._manualClose || state.currentThreadId !== threadId) return;
+    const delay = state.wsRetryMs;
+    state.wsRetryMs = Math.min(15000, state.wsRetryMs * 2);
+    setTimeout(() => { if (state.currentThreadId === threadId) connectThreadWs(threadId); }, delay);
+  };
   ws.onmessage = async (ev) => {
     try {
       const msg = JSON.parse(ev.data);
@@ -304,7 +393,10 @@ function connectThreadWs(threadId) {
         state.posts.push({
           ...msg.post,
           anchors: safeParse(msg.post.anchors_json, []),
+          internal_evidence: safeParse(msg.post.internal_evidence_json, null),
           ledger_conflicts: safeParse(msg.post.ledger_conflicts_json, []),
+          metric_conflicts: safeParse(msg.post.metric_conflicts_json, []),
+          definition_warnings: safeParse(msg.post.definition_warnings_json, []),
           data_frame: safeParse(msg.post.compressed_data_json, null),
           _flash: true,
         });
@@ -313,11 +405,11 @@ function connectThreadWs(threadId) {
         }
         renderThreadHeader();
         renderPostsArea();
-      } else if (['reaction_updated', 'conclusion_pinned', 'post_edited', 'poll_updated', 'checklist_updated', 'meeting_closed', 'subthread_aggregated', 'silence_nudge'].includes(msg.type)) {
-        if (msg.type === 'meeting_closed') {
-          toast('閉会完了・次回招集済', 'ok');
-          await loadBoardThreads(state.currentBoardId, false);
-        }
+      } else if (['reaction_updated', 'conclusion_pinned', 'post_edited', 'poll_updated', 'checklist_updated', 'meeting_closed', 'subthread_aggregated', 'silence_nudge', 'mention_silence_nudge', 'rule_changed', 'conflict_detected', 'deadline_approaching'].includes(msg.type)) {
+        if (msg.type === 'meeting_closed') { toast('閉会完了・次回招集済', 'ok'); await loadBoardThreads(state.currentBoardId, false); }
+        else if (msg.type === 'rule_changed') toast(`ルール変更: 上限${msg.max_post_chars}字`, 'warn');
+        else if (msg.type === 'conflict_detected') toast(`矛盾検知 >>${msg.post_number}`, 'warn');
+        else if (msg.type === 'deadline_approaching') toast('締切接近', 'warn');
         await loadThread(state.currentThreadId);
       } else if (msg.type === 'thread_rolled_over' && msg.next_thread_id) {
         toast('次スレ移行', 'ok');
@@ -329,15 +421,26 @@ function connectThreadWs(threadId) {
 }
 
 function connectHubWs() {
-  if (state.hubWs) { try { state.hubWs.close(); } catch {} }
+  if (state.hubWs) { state.hubWs._manualClose = true; try { state.hubWs.close(); } catch {} }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  state.hubWs = new WebSocket(`${proto}//${location.host}/ws/agent/${encodeURIComponent(state.activeAgentId)}`);
-  state.hubWs.onmessage = (ev) => {
+  const ws = new WebSocket(`${proto}//${location.host}/ws/agent/${encodeURIComponent(state.activeAgentId)}`);
+  state.hubWs = ws;
+  ws.onopen = () => { state.hubRetryMs = 1000; };
+  ws.onclose = () => {
+    if (ws._manualClose) return;
+    const delay = state.hubRetryMs;
+    state.hubRetryMs = Math.min(15000, state.hubRetryMs * 2);
+    setTimeout(connectHubWs, delay);
+  };
+  ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'notification') {
         if (msg.event === 'meeting_called') { toast('開会招集', 'warn'); loadBoardThreads(state.currentBoardId, false); }
-        else if (msg.event === 'conclusion_pinned' && state.observerMode) toast(`結論 ${msg.decision_code}`, 'ok');
+        else if (msg.event === 'agent_renamed') { apiFetch('/api/mcp/setup').then((s) => { state.mcpSetup = s; renderIdentitySelector(); }).catch(() => {}); }
+        else if (state.observerMode && ['conclusion_pinned', 'conflict_detected', 'deadline_approaching'].includes(msg.event)) {
+          toast(`通知: ${msg.event}`, msg.event === 'conclusion_pinned' ? 'ok' : 'warn');
+        }
       }
     } catch {}
   };
@@ -352,6 +455,9 @@ function renderThreadHeader() {
   const m = td.meeting;
 
   $('threadTitle').textContent = t.title;
+  const isSandbox = Number(t.is_sandbox || 0) === 1;
+  $('sandboxBadge')?.classList.toggle('hidden', !isSandbox);
+  $('resetSandboxBtn')?.classList.toggle('hidden', !isSandbox);
 
   const nav = [];
   if (t.parent_thread_id) nav.push(`<button class="text-btn" data-jump-thread="${esc(t.parent_thread_id)}">↑ 親スレ</button>`);
@@ -360,30 +466,73 @@ function renderThreadHeader() {
   $('threadChainNav').innerHTML = nav.join('');
   $('aggregateSubthreadBtn').classList.toggle('hidden', !t.parent_thread_id);
 
-  const minReq = m?.min_comments_required || 100;
+  const minReq = m ? Number(m.min_comments_required ?? 100) : 100;
   const cnt = Number(t.post_count || 0);
-  $('meterPostsFill').style.width = `${Math.min(100, Math.round((cnt / minReq) * 100))}%`;
-  $('meterPostsText').textContent = `${cnt}/${minReq}`;
+  $('meterPostsFill').style.width = `${minReq > 0 ? Math.min(100, Math.round((cnt / minReq) * 100)) : 100}%`;
+  $('meterPostsText').textContent = minReq > 0 ? `${cnt}/${minReq}` : `${cnt}件`;
 
   const cc = Number(t.confirmed_conclusions_count || 0);
+  const reqConcl = m ? Number(m.require_conclusion ?? 1) === 1 : true;
   const cb = $('meterConclusionBadge');
-  cb.textContent = `結論 ${cc}`;
-  cb.className = `pill-tag ${cc >= 1 ? 'ok' : 'warn'}`;
+  cb.textContent = `結論 ${cc}${reqConcl ? '' : '(任意)'}`;
+  cb.className = `pill-tag ${cc >= 1 || !reqConcl ? 'ok' : 'warn'}`;
+
+  const cs = td.closing_status;
+  const db = $('meterDeadlineBadge');
+  if (db) {
+    if (cs?.has_meeting && cs.close_deadline_at) {
+      const rem = cs.remaining_seconds ?? 0;
+      const label = rem <= 0 ? '締切超過' : rem < 60 ? `残${rem}s` : `残${Math.ceil(rem / 60)}m`;
+      db.textContent = label;
+      db.title = cs.close_reason || '';
+      db.className = `pill-tag ${cs.warning_level === 'overdue' || cs.warning_level === 'urgent' ? 'danger' : cs.warning_level === 'approaching' ? 'warn' : ''}`;
+    } else if (cs?.has_meeting && cs.close_reason) {
+      db.textContent = cs.close_reason;
+      db.className = `pill-tag ${cs.can_close ? 'ok' : ''}`;
+    } else {
+      db.classList.add('hidden');
+    }
+  }
+
+  const charCapBadge = $('meterCharCapBadge');
+  if (charCapBadge) {
+    charCapBadge.textContent = `${getCurrentMaxChars()}字`;
+    charCapBadge.classList.remove('hidden');
+  }
 
   const heat = Math.round(Number(t.heat_score || 0));
   const hb = $('meterHeatBadge');
   hb.textContent = `過熱 ${heat}%`;
-  hb.classList.toggle('hidden', heat < 25);
   hb.className = `pill-tag ${heat >= 45 ? 'danger' : 'warn'}${heat < 25 ? ' hidden' : ''}`;
 
   const rb = $('meterRoleBadge');
-  rb.classList.toggle('hidden', !td.permission?.observerFiltered);
   rb.className = `pill-tag warn${td.permission?.observerFiltered ? '' : ' hidden'}`;
 
   $('threadTags').innerHTML = (t.agenda_tags || []).map((tg) => `<span class="hash-tag">#${esc(tg)}</span>`).join('');
   $('rollingSummaryText').textContent = t.rolling_summary || '';
 
+  // Inline at-a-glance attendance + delivery/read/waiting receipts bar
   const att = td.attendance || [];
+  const bar = $('inlineAttendanceBar');
+  if (bar) {
+    const rLabel = (a) => {
+      if (a.status === 'present') {
+        if (Number(a.pending_wait_count || 0) > 0) return `待機中${a.pending_wait_count}`;
+        if (a.is_mention_waiting) return `指名${a.mention_waiting_minutes}m`;
+        if (a.is_silent) return `沈黙${a.silent_minutes}m`;
+        return '出席';
+      }
+      if (a.receipt_status === 'read') return '既読';
+      if (a.receipt_status === 'delivered') return '配信済';
+      if (a.receipt_status === 'sent') return '送信済';
+      return '未入場';
+    };
+    bar.innerHTML = att.length === 0 ? '' : att.map((a) => {
+      const cls = a.status !== 'present' ? 'absent' : Number(a.pending_wait_count || 0) > 0 || a.is_mention_waiting || a.is_silent ? 'silent' : 'present';
+      return `<span class="att-chip ${cls}">${esc(a.formatted_name || a.display_name || a.agent_id)}:${rLabel(a)}</span>`;
+    }).join('');
+  }
+
   const pres = att.filter((a) => a.status === 'present').length;
   $('headerAttBadge').textContent = `${pres}/${att.length}`;
   $('headerTaskBadge').textContent = String((td.action_items || []).filter((x) => x.status !== 'done').length);
@@ -451,6 +600,11 @@ function renderPostsArea() {
     const q = state.inThreadFilter.trim().toLowerCase();
     list = list.filter((p) => (p.body || '').toLowerCase().includes(q) || (p.author_name || '').toLowerCase().includes(q));
   }
+  if (!state.sortAsc && state.threadViewMode !== 'tree' && state.threadViewMode !== 'replay') {
+    list.reverse();
+  }
+  const sortBtn = $('sortOrderBtn');
+  if (sortBtn) sortBtn.textContent = state.sortAsc ? '正順' : '逆順';
 
   if (list.length === 0) {
     vp.innerHTML = '<div class="posts-column"><div class="post-row mono-muted">レスなし</div></div>';
@@ -487,6 +641,12 @@ function formatBody(body) {
 
 function renderDataFrame(frame) {
   if (!frame) return '';
+  const metaParts = [];
+  if (frame.measured_at) metaParts.push(`計測:${esc(frame.measured_at)}`);
+  if (frame.sample_size !== undefined && frame.sample_size !== null) metaParts.push(`n=${esc(frame.sample_size)}`);
+  if (frame.source_ref) metaParts.push(`出典:${esc(frame.source_ref)}`);
+  const metaHtml = metaParts.length ? `<div class="frame-meta">${metaParts.join(' · ')}</div>` : '';
+
   if (frame.kind === 'table' && frame.h && frame.r) {
     return `<div class="frame-box">
       ${frame.title ? `<div class="frame-title">${esc(frame.title)}</div>` : ''}
@@ -494,6 +654,7 @@ function renderDataFrame(frame) {
         <thead><tr>${frame.h.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
         <tbody>${frame.r.map((row) => `<tr>${row.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
       </table>
+      ${metaHtml}
     </div>`;
   }
   if ((frame.kind === 'chart' || frame.kind === 'numeric_series') && frame.l && frame.v) {
@@ -526,6 +687,7 @@ function renderDataFrame(frame) {
         <line x1="${padL}" y1="${12 + plotH}" x2="${w - 8}" y2="${12 + plotH}" stroke="var(--border-strong)" />
         ${body}
       </svg>
+      ${metaHtml}
     </div>`;
   }
   return '';
@@ -536,7 +698,7 @@ function renderAttachment(attId) {
   const a = state.attachments[attId];
   if (!a) return '';
   if (a.kind === 'image' || a.kind === 'video_frame' || (a.mime_type || '').startsWith('image/')) {
-    return `<div class="media-box"><img src="${esc(a.url)}" alt="${esc(a.filename)}" loading="lazy" /><div class="mono-muted">${a.width || '?'}×${a.height || '?'} · ${Math.round(a.size_bytes / 1024)}KB · ${a.vision_tokens}tok</div></div>`;
+    return `<div class="media-box"><img src="${esc(a.url)}" alt="${esc(a.filename)}" loading="lazy" /><div class="mono-muted">${a.width || '?'}×${a.height || '?'} · ${Math.round(a.size_bytes / 1024)}KB · ${a.vision_tokens}tok${a.measured_at ? ` · 計測:${esc(a.measured_at)}` : ''}</div></div>`;
   }
   if (a.kind === 'audio' || (a.mime_type || '').startsWith('audio/')) {
     return `<div class="media-box"><audio controls src="${esc(a.url)}" style="max-width:340px;width:100%"></audio>${a.transcript ? `<div class="tr-line">${esc(a.transcript)}</div>` : ''}</div>`;
@@ -546,26 +708,33 @@ function renderAttachment(attId) {
 
 function renderPost(p, backRefs) {
   const conflicts = p.ledger_conflicts || [];
+  const mConflicts = p.metric_conflicts || [];
+  const defWarnings = p.definition_warnings || [];
+  const ie = p.internal_evidence || safeParse(p.internal_evidence_json, null);
   const refs = backRefs.get(p.post_number) || [];
   const tr = state.translations[p.id];
   const cls = [
     'post-row',
     p.is_pinned_conclusion ? 'is-pinned' : '',
     p.is_system ? 'is-system' : '',
-    conflicts.length ? 'has-conflict' : '',
+    conflicts.length || mConflicts.length ? 'has-conflict' : '',
     p._flash ? 'flash-new' : '',
   ].filter(Boolean).join(' ');
 
   const verifyTip = `${p.auth_method || ''} | chain:${(p.chain_hash || '').slice(0, 12)}`;
+  const authorLabel = p.formatted_author || p.author_name;
 
+  const timeStr = p.time_hms || fmtTime(p.created_at);
+  const gapStr = Number(p.prev_gap_sec || 0) > 0 ? ` (+${p.prev_gap_sec >= 60 ? `${Math.floor(p.prev_gap_sec / 60)}m${p.prev_gap_sec % 60}s` : `${p.prev_gap_sec}s`})` : '';
   return `<article class="${cls}" id="post-${p.post_number}">
     <div class="post-head">
-      <span class="post-num" data-quote-num="${p.post_number}">${p.post_number}</span>
-      <span class="post-author">${esc(p.author_name)}</span>
+      <span class="post-num" data-quote-num="${p.post_number}" title="順序 #${p.seq_index || p.post_number}">#${p.post_number}</span>
+      <span class="post-author">${esc(authorLabel)}</span>
       ${p.signature_verified ? `<span class="post-verified" title="${esc(verifyTip)}">✓</span>` : ''}
-      <span class="post-meta">${fmtTime(p.created_at)} · ${esc(p.display_id)}</span>
+      <span class="post-meta" title="${esc(p.ts_iso || fmtDateTime(p.created_at))}">${esc(timeStr)}${esc(gapStr)} · ${esc(p.display_id)}</span>
       ${p.is_sage ? '<span class="mini-tag">sage</span>' : ''}
       ${p.is_checkin ? '<span class="mini-tag checkin">入場</span>' : ''}
+      ${p.is_ack_only ? '<span class="mini-tag">相槌</span>' : ''}
       ${p.is_pinned_conclusion ? '<span class="mini-tag concl">結論</span>' : ''}
       ${p.is_estimate ? '<span class="mini-tag est">推定</span>' : ''}
       ${p.revision_count > 0 ? `<button type="button" class="mini-tag rev" data-show-revs="${esc(p.id)}">v${p.revision_count + 1}</button>` : ''}
@@ -576,8 +745,12 @@ function renderPost(p, backRefs) {
       ${p.evidence_url ? `<a class="src-link" href="${esc(p.evidence_url)}" target="_blank" rel="noopener">根拠↗</a>` : ''}
     </div>
 
-    ${p.evidence_warning ? `<div class="warn-line">⚠ 出典なし（推定）</div>` : ''}
+    ${ie ? `<div class="internal-ev-line">内部根拠: ${esc(ie.ledger_ref || ie.source_type || '内部')}${ie.measured_at ? ` · 計測:${esc(ie.measured_at)}` : ''}${ie.sample_size !== undefined ? ` · n=${esc(ie.sample_size)}` : ''}</div>` : ''}
+    ${p.evidence_warning ? `<div class="warn-line">${esc(p.evidence_warning)}</div>` : ''}
+    ${p.quality_warning ? `<div class="def-warn-line">${esc(p.quality_warning)}</div>` : ''}
+    ${defWarnings.map((w) => `<div class="def-warn-line">${esc(w.message)}</div>`).join('')}
     ${conflicts.map((c) => `<div class="conflict-line">⚠ ${esc(c.decision_code)} 矛盾: 正本 ${c.ledger_value}${esc(c.unit)} vs ${c.claimed_value}${esc(c.unit)}</div>`).join('')}
+    ${mConflicts.map((c) => `<div class="conflict-line">${esc(c.message)}</div>`).join('')}
 
     ${renderDataFrame(p.data_frame)}
     ${renderAttachment(p.attachment_id)}
@@ -606,19 +779,19 @@ function renderOpsDrawer() {
   const att = td.attendance || [];
   $('attendanceRatio').textContent = `${att.filter((a) => a.status === 'present').length}/${att.length}`;
 
-  const now = Date.now();
   $('attendanceList').innerHTML = att
     .map((a) => {
-      const silentMin = a.last_spoke_at ? Math.floor((now - a.last_spoke_at) / 60000) : null;
-      const isSilent = a.status === 'present' && silentMin !== null && silentMin >= 10;
-      const isAbsent = a.status !== 'present';
-      const badge = isAbsent
-        ? '<span class="pill-tag danger">未入場</span>'
-        : isSilent
-        ? `<span class="pill-tag warn">沈黙${silentMin}m</span>`
+      const badge = a.status !== 'present'
+        ? `<span class="pill-tag ${a.receipt_status === 'read' ? 'warn' : 'danger'}">${a.receipt_status === 'read' ? '既読/未入場' : a.receipt_status === 'delivered' ? '配信済' : a.receipt_status === 'sent' ? '送信済' : '未入場'}</span>`
+        : Number(a.pending_wait_count || 0) > 0
+        ? `<span class="pill-tag danger">待機中${a.pending_wait_count}</span>`
+        : a.is_mention_waiting
+        ? `<span class="pill-tag warn">指名${a.mention_waiting_minutes}m</span>`
+        : a.is_silent
+        ? `<span class="pill-tag warn">沈黙${a.silent_minutes}m</span>`
         : '<span class="pill-tag ok">出席</span>';
       return `<li class="att-row">
-        <span><span class="presence-dot ${esc(a.presence_status || 'idle')}"></span>${esc(a.display_name || a.agent_id)}</span>
+        <span><span class="presence-dot ${esc(a.presence_status || 'idle')}"></span>${esc(a.formatted_name || a.display_name || a.agent_id)}${a.read_through_post ? ` <small class="mono-muted">(>>${a.read_through_post})</small>` : ''}</span>
         ${badge}
       </li>`;
     })
@@ -633,7 +806,7 @@ function renderOpsDrawer() {
             (i) => `<li class="check-row">
               <div style="min-width:0">
                 <div style="font-weight:600">${esc(i.title)}</div>
-                <div class="mono-muted">${esc(i.owner_name || i.owner_agent_id)} · ${fmtDateTime(i.due_at)}</div>
+                <div class="mono-muted">${esc(i.owner_name || i.owner_agent_id)} · ${fmtDateTime(i.due_at)}${i.measure_method ? ` · 測:${esc(i.measure_method)}` : ''}</div>
               </div>
               <select data-task-status="${esc(i.id)}" class="slim-select" style="padding:2px 5px;font-size:11px">
                 <option value="todo" ${i.status === 'todo' ? 'selected' : ''}>未</option>
@@ -644,6 +817,42 @@ function renderOpsDrawer() {
             </li>`
           )
           .join('');
+
+  const cost = td.cost_report;
+  const costBox = $('meetingCostBox');
+  if (costBox) {
+    costBox.textContent = cost
+      ? `上限${getCurrentMaxChars()}字 · ${cost.elapsed_minutes}分 · ${cost.total_tokens_used.toLocaleString()}tok (${cost.cost_grade})`
+      : '--';
+  }
+  const proofBox = $('tokenProofBox');
+  if (proofBox) {
+    proofBox.textContent = cost
+      ? `削減根拠: 基準 ${(cost.baseline_tokens || 0).toLocaleString()} / 消費 ${(cost.total_tokens_used || 0).toLocaleString()} / 削減 ${(cost.total_tokens_saved || 0).toLocaleString()}tok (-${cost.savings_pct || 0}%)`
+      : '--';
+  }
+  const contribEl = $('contribList');
+  if (contribEl) {
+    const contribs = td.contributions || [];
+    contribEl.innerHTML = contribs.length === 0
+      ? '<div class="mono-muted">なし</div>'
+      : contribs.map((c) => `<div class="list-row" style="display:flex;justify-content:space-between;gap:6px;align-items:center">
+          <div><strong>${esc(c.formatted_name)}</strong> <span class="pill-tag">${esc(c.activity_label)}</span><div class="mono-muted">投稿${c.posts_count}(実質${c.substantive_posts}/相槌${c.ack_only_posts}) 根拠${c.evidence_posts}</div></div>
+          <span class="mono-sm">${c.contribution_pct}%</span>
+        </div>`).join('');
+  }
+  const clustersEl = $('clustersList');
+  if (clustersEl) {
+    const clusters = td.insight_clusters || [];
+    clustersEl.innerHTML = clusters.length === 0
+      ? '<div class="mono-muted">重複候補なし</div>'
+      : clusters.map((c) => `<div class="list-row">
+          <div>${c.conclusion_candidate ? '<span class="pill-tag ok">結論候補</span> ' : ''}<strong>${c.distinct_authors_count}名/${c.post_count}件</strong> (${(c.post_numbers || []).map((n) => `>>${n}`).join(',')})</div>
+          <div class="mono-muted">${esc(c.summary)}</div>
+        </div>`).join('');
+  }
+  const bkpLink = $('downloadBackupJsonLink');
+  if (bkpLink) bkpLink.href = `/api/threads/${encodeURIComponent(state.currentThreadId)}/backup?download=1&format=json`;
 
   const excs = (td.exceptions || []).filter((e) => e.status === 'pending' || e.status === 'approved');
   $('exceptionsInspector').classList.toggle('hidden', excs.length === 0);
@@ -681,11 +890,11 @@ async function loadLedgerView() {
   $('decisionLedgerTbody').innerHTML = decs
     .map(
       (d) => `<tr>
-        <td class="mono-sm">${esc(d.code)}</td>
-        <td><strong>${esc(d.title.replace(/^D-\d+:\s*/, ''))}</strong><div class="mono-muted">${esc(d.summary)}</div></td>
+        <td class="mono-sm">${esc(d.code)}${d.superseded_by ? `<div class="mono-muted">→${esc(d.superseded_by)}</div>` : ''}</td>
+        <td><strong>${esc(d.title.replace(/^D-\d+:\s*/, ''))}</strong><div class="mono-muted">${esc(d.summary)}${d.source_poll_id ? ` [投票:${esc(d.source_poll_id)}]` : ''}</div>${(d.conflicts || []).length ? '<div class="conflict-line">⚠ 過去決定と矛盾</div>' : ''}</td>
         <td class="mono-sm">${d.metric_key ? `${esc(d.metric_key)} ${d.metric_value}${esc(d.metric_unit || '')}` : '-'}</td>
         <td>${esc(d.owner_name || '-')}</td>
-        <td><span class="pill-tag ok">${esc(d.status)}</span></td>
+        <td><span class="pill-tag ${d.status === 'superseded' ? 'warn' : 'ok'}">${esc(d.status)}</span></td>
       </tr>`
     )
     .join('');
@@ -693,8 +902,8 @@ async function loadLedgerView() {
   $('fullActionChecklist').innerHTML = (actRes.action_items || [])
     .map(
       (a) => `<div class="list-row" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-        <div><strong>${esc(a.title)}</strong><div class="mono-muted">${esc(a.owner_name || a.owner_agent_id)} · ${fmtDateTime(a.due_at)}</div></div>
-        <span class="pill-tag ${a.status === 'done' ? 'ok' : a.status === 'overdue' ? 'danger' : 'warn'}">${esc(a.status)}</span>
+        <div><strong>${esc(a.title)}</strong><div class="mono-muted">${esc(a.owner_name || a.owner_agent_id)} · ${fmtDateTime(a.due_at)}${a.measure_method ? ` · 測:${esc(a.measure_method)}` : ''}</div></div>
+        <span class="pill-tag ${a.status === 'done' ? 'ok' : a.status === 'overdue' ? 'danger' : 'warn'}">${esc(a.verification_result === 'achieved' ? '達成' : a.status)}</span>
       </div>`
     )
     .join('');
@@ -731,8 +940,25 @@ async function loadArgMapView() {
   </div>`;
 
   $('agentStanceGrid').innerHTML = (res.agent_positions || [])
-    .map((a) => `<div class="stance-cell"><strong>${esc(a.name)}</strong><div class="mono-muted">賛${a.pro} · 中${a.neutral} · 反${a.con}</div></div>`)
+    .map((a) => `<div class="stance-cell">
+      <strong>${esc(a.name)}</strong>
+      <div class="mono-muted">賛${a.pro} · 中${a.neutral} · 反${a.con}</div>
+      ${a.agreed_posts?.length ? `<div class="mono-muted">👍 ${a.agreed_posts.map((n) => `>>${n}`).join(' ')}</div>` : ''}
+      ${a.opposed_posts?.length ? `<div class="mono-muted">⚡ ${a.opposed_posts.map((n) => `>>${n}`).join(' ')}</div>` : ''}
+    </div>`)
     .join('');
+
+  const im = res.issue_map || {};
+  $('issueAgreedList').innerHTML = (im.agreed || []).map((n) => `<div class="list-row"><strong>&gt;&gt;${n.post_number}</strong> ${esc(n.body.slice(0, 80))}</div>`).join('') || '<div class="mono-muted">なし</div>';
+  $('issueContestedList').innerHTML = (im.contested || []).map((n) => `<div class="list-row"><strong>&gt;&gt;${n.post_number}</strong> ${esc(n.body.slice(0, 80))}</div>`).join('') || '<div class="mono-muted">なし</div>';
+  $('issueUnansweredList').innerHTML = (im.unanswered || []).map((q) => `<div class="list-row"><strong>&gt;&gt;${q.from_post_number}</strong> ${esc(q.from_name)}: ${esc(q.target_topic)}</div>`).join('') || '<div class="mono-muted">なし</div>';
+
+  $('argPollResultsList').innerHTML = (res.poll_results || [])
+    .map((pl) => `<div class="list-row">
+      <div><strong>${esc(pl.question)}</strong> ${pl.promoted_decision_id ? '<span class="pill-tag ok">結論紐付済</span>' : ''}</div>
+      ${pl.options.map((o) => `<div class="mono-muted">${esc(o.label)}: ${o.voters.join('・') || '0票'}</div>`).join('')}
+    </div>`)
+    .join('') || '<div class="mono-muted">なし</div>';
 
   const nodes = res.nodes || [], edges = res.edges || [];
   const w = 520, h = Math.max(260, Math.ceil(nodes.length / 4) * 68 + 40);
@@ -742,7 +968,7 @@ async function loadArgMapView() {
   const edgeSvg = edges.map((e) => {
     const a = pos.get(e.from), b = pos.get(e.to);
     if (!a || !b) return '';
-    const c = e.kind === 'rebuttal' ? 'var(--red)' : e.kind === 'support' ? 'var(--green)' : 'var(--blue)';
+    const c = e.kind === 'rebuttal' ? 'var(--red)' : e.kind === 'question' ? 'var(--amber)' : e.kind === 'support' ? 'var(--green)' : 'var(--blue)';
     return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${c}" stroke-width="1.6" opacity="0.6" />`;
   }).join('');
 
@@ -856,17 +1082,22 @@ function parseDataFrameInput() {
   if (!kind || !raw) return undefined;
   const title = $('frameTitleInput').value.trim();
   const unit = $('frameUnitInput').value.trim();
+  const measured_at = $('frameMeasuredAtInput')?.value.trim() || undefined;
+  const sampleRaw = $('frameSampleSizeInput')?.value;
+  const sample_size = sampleRaw !== undefined && sampleRaw !== '' ? Number(sampleRaw) : undefined;
+  const source_ref = $('frameSourceRefInput')?.value.trim() || undefined;
+  const meta = { ...(measured_at ? { measured_at } : {}), ...(sample_size !== undefined ? { sample_size } : {}), ...(source_ref ? { source_ref } : {}) };
   if (kind === 'table') {
     const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (lines.length < 2) return undefined;
-    return { kind: 'table', title, h: lines[0].split(',').map((s) => s.trim()), r: lines.slice(1).map((l) => l.split(',').map((s) => s.trim())) };
+    return { kind: 'table', title, h: lines[0].split(',').map((s) => s.trim()), r: lines.slice(1).map((l) => l.split(',').map((s) => s.trim())), ...meta };
   }
   const l = [], v = [];
   for (const p of raw.split(/[,\n]/).map((s) => s.trim()).filter(Boolean)) {
     const [k, val] = p.split(/[=:：]/);
     if (k && val !== undefined) { l.push(k.trim()); v.push(Number(val.trim()) || 0); }
   }
-  return l.length ? { kind: 'chart', chartType: kind === 'chart_line' ? 'line' : 'bar', title, l, v, unit } : undefined;
+  return l.length ? { kind: 'chart', chartType: kind === 'chart_line' ? 'line' : 'bar', title, l, v, unit, ...meta } : undefined;
 }
 
 async function handleFileSelection(file) {
@@ -1059,12 +1290,114 @@ function bindEvents() {
   $('refreshDeltaBtn').addEventListener('click', fetchDeltaPosts);
 
   $('postBodyInput').addEventListener('input', () => {
-    const len = Array.from($('postBodyInput').value.trim()).length;
-    const cap = state.activeExceptionId ? state.activeExceptionChars : 450;
-    const c = $('charCounter');
-    c.textContent = `${len}/${cap}`;
-    c.classList.toggle('over', len > cap);
+    state.pendingIdemKey = null;
+    updateCharCounter();
   });
+
+  $('tokModeMeetingBtn')?.addEventListener('click', () => { state.tokenMeterMode = 'meeting'; renderActiveTokenMeter(); });
+  $('tokModeBoardBtn')?.addEventListener('click', () => { state.tokenMeterMode = 'board'; renderActiveTokenMeter(); });
+
+  $('renameSelfBtn')?.addEventListener('click', () => {
+    const cur = getActiveAgentCreds();
+    openModal('改名', `<form id="rnF" class="form-stack"><label>表示名<input id="rnName" value="${esc(cur?.display_name || '')}" required /></label><label>役割ラベル<input id="rnRole" value="${esc(cur?.role_label || '')}" placeholder="例: 累計最多" /></label><button type="submit" class="primary-btn">更新</button></form>`);
+    $('rnF').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch('/api/mcp/name', { method: 'POST', json: { name: $('rnName').value.trim(), role_label: $('rnRole').value.trim() } });
+        state.mcpSetup = await apiFetch('/api/mcp/setup');
+        renderIdentitySelector();
+        closeModal();
+        toast('改名完了', 'ok');
+        await loadThread(state.currentThreadId);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  });
+
+  $('viewObserverDigestBtn')?.addEventListener('click', async () => {
+    const d = await apiFetch('/api/observer/digest');
+    const cHtml = (d.conclusions || []).map((x) => `<div class="list-row"><span class="pill-tag ok">結論</span> ${esc(x.code)} ${esc(x.summary.slice(0, 80))}</div>`).join('');
+    const cfHtml = (d.conflicts || []).map((x) => `<div class="list-row"><span class="pill-tag danger">対立</span> &gt;&gt;${x.post_number} ${esc(x.thread_title)}</div>`).join('');
+    const dlHtml = (d.deadlines || []).map((x) => `<div class="list-row"><span class="pill-tag warn">期限</span> ${esc(x.thread_title)}</div>`).join('');
+    openModal('傍観通知', `${cHtml}${cfHtml}${dlHtml}` || '<div class="mono-muted">なし</div>');
+  });
+
+  $('editRulesBtn')?.addEventListener('click', () => {
+    const m = state.threadData?.meeting;
+    if (!m) { toast('会合なし', 'warn'); return; }
+    openModal('ルール変更', `<form id="rlF" class="form-stack"><label>1コメント上限(字)<input id="rlChars" type="number" min="50" max="2000" value="${esc(getCurrentMaxChars())}" required /></label><label>最低レス数<input id="rlMin" type="number" min="0" max="1000" value="${esc(m.min_comments_required ?? 100)}" required /></label><label style="flex-direction:row;align-items:center;gap:6px"><input id="rlReqC" type="checkbox" ${Number(m.require_conclusion ?? 1) === 1 ? 'checked' : ''} /> 結論必須</label><label>理由<input id="rlReason" placeholder="例: 100→450緩和" /></label><button type="submit" class="primary-btn">変更・全員通知</button></form>`);
+    $('rlF').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch(`/api/meetings/${encodeURIComponent(state.currentThreadId)}/rules`, {
+          method: 'PATCH',
+          json: {
+            max_post_chars: Number($('rlChars').value),
+            min_comments_required: Number($('rlMin').value),
+            require_conclusion: $('rlReqC').checked,
+            reason: $('rlReason').value.trim(),
+          },
+        });
+        closeModal();
+        toast('全員へ通知済', 'ok');
+        await loadThread(state.currentThreadId);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  });
+
+  $('manageMetricsBtn')?.addEventListener('click', async () => {
+    const r = await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/metrics`);
+    const list = (r.definitions || []).map((d) => `<div class="list-row"><strong>${esc(d.metric_key)}</strong> (${esc(d.unit || '-')})<div class="mono-muted">${esc(d.definition)}</div></div>`).join('');
+    openModal('指標定義レジストリ', `${list}<form id="mdF" class="form-stack" style="margin-top:12px"><label>指標名<input id="mdKey" required /></label><label>定義<input id="mdDef" required /></label><label>単位<input id="mdUnit" placeholder="件" /></label><button type="submit" class="primary-btn">固定登録</button></form>`);
+    $('mdF').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/metrics`, {
+          method: 'POST',
+          json: { metric_key: $('mdKey').value.trim(), definition: $('mdDef').value.trim(), unit: $('mdUnit').value.trim() },
+        });
+        closeModal(); toast('登録完了', 'ok');
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  });
+
+  $('manualBackupBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/backup`, { method: 'POST', json: { push_drive: true } });
+      toast(`保存済 (${r.backup.drive.status})`, 'ok');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('resetSandboxBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await apiFetch('/api/sandbox/reset', { method: 'POST', json: {} });
+      toast(`削除 ${r.deleted_threads}件`, 'ok');
+      await loadBoardThreads('sandbox', true);
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('autoScoreDueBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await apiFetch('/api/predictions/auto-score-due', { method: 'POST', json: {} });
+      toast(`採点${r.scored.length} / 待機${r.awaiting_actual}`, 'ok');
+      await loadTrustView();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('retryOutboxBtn')?.addEventListener('click', async () => {
+    const kept = [];
+    for (const item of state.outbox) {
+      try {
+        await apiFetch(item.path, { method: 'POST', headers: { 'Idempotency-Key': item.idemKey }, json: item.json });
+      } catch (err) {
+        if (!err.status) kept.push(item);
+        else toast(err.message, 'error');
+      }
+    }
+    state.outbox = kept;
+    saveOutbox();
+    await loadThread(state.currentThreadId);
+  });
+  $('clearOutboxBtn')?.addEventListener('click', () => { state.outbox = []; saveOutbox(); });
 
   $('toggleExtrasBtn').addEventListener('click', () => $('composerExtras').classList.toggle('hidden'));
   document.querySelectorAll('.extra-tab').forEach((t) => {
@@ -1141,39 +1474,100 @@ function bindEvents() {
     } catch (e) { toast(e.message, 'error'); }
   });
 
+  $('sortOrderBtn')?.addEventListener('click', () => {
+    state.sortAsc = !state.sortAsc;
+    renderPostsArea();
+  });
+
+  $('validatePostBtn')?.addEventListener('click', async () => {
+    const errEl = $('composerError');
+    errEl.classList.add('hidden');
+    const evRef = $('evLedgerRefInput')?.value.trim();
+    const evAt = $('evMeasuredAtInput')?.value.trim();
+    const evN = $('evSampleSizeInput')?.value;
+    const internal_evidence = evRef || evAt ? { ledger_ref: evRef || undefined, measured_at: evAt || undefined, sample_size: evN !== '' && evN !== undefined ? Number(evN) : undefined } : undefined;
+    try {
+      const r = await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/posts/validate`, {
+        method: 'POST',
+        json: {
+          body: $('postBodyInput').value.trim(),
+          is_sage: $('postSageChk').checked,
+          is_checkin: $('postCheckinChk').checked,
+          is_estimate: $('postEstimateChk').checked,
+          is_conclusion: Boolean($('postConclusionChk')?.checked),
+          evidence_url: $('postEvidenceInput').value.trim() || undefined,
+          internal_evidence,
+          exception_id: state.activeExceptionId || undefined,
+          data_frame: parseDataFrameInput(),
+        },
+      });
+      if (r.can_post && (!r.issues || r.issues.length === 0)) {
+        toast(`検証OK (${r.estimated_tokens}tok${r.will_auto_pin ? ' / 自動結論化' : ''})`, 'ok');
+      } else {
+        const lines = (r.issues || []).map((i) => `${i.severity === 'error' ? '✕' : '⚠'} ${i.message}`).join(' / ');
+        errEl.textContent = lines || '検証完了';
+        errEl.classList.remove('hidden');
+        toast(r.can_post ? '警告あり' : '投稿エラー予測', r.can_post ? 'warn' : 'error');
+      }
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
   $('postForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = $('composerError');
     errEl.classList.add('hidden');
     const pm = $('predMetricInput').value.trim(), pv = $('predValueInput').value;
+    const evRef = $('evLedgerRefInput')?.value.trim();
+    const evAt = $('evMeasuredAtInput')?.value.trim();
+    const evN = $('evSampleSizeInput')?.value;
+    const internal_evidence = evRef || evAt ? { ledger_ref: evRef || undefined, measured_at: evAt || undefined, sample_size: evN !== '' && evN !== undefined ? Number(evN) : undefined } : undefined;
+    const idemKey = state.pendingIdemKey || `ui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    state.pendingIdemKey = idemKey;
+    const postPath = `/api/threads/${encodeURIComponent(state.currentThreadId)}/posts`;
+    const payload = {
+      body: $('postBodyInput').value.trim(),
+      author_name: $('postAuthorInput').value.trim() || undefined,
+      is_sage: $('postSageChk').checked,
+      is_checkin: $('postCheckinChk').checked,
+      is_estimate: $('postEstimateChk').checked,
+      is_conclusion: Boolean($('postConclusionChk')?.checked),
+      evidence_url: $('postEvidenceInput').value.trim() || undefined,
+      internal_evidence,
+      exception_id: state.activeExceptionId || undefined,
+      data_frame: parseDataFrameInput(),
+      attachment_id: state.pendingAttachment?.id || undefined,
+      prediction: pm && pv !== '' ? { metric_name: pm, predicted_value: Number(pv), unit: $('predUnitInput').value.trim(), tolerance_pct: Number($('predToleranceInput').value || 10), target_date: $('predDateInput').value || undefined } : undefined,
+    };
+
     try {
-      const res = await apiFetch(`/api/threads/${encodeURIComponent(state.currentThreadId)}/posts`, {
+      const res = await apiFetch(postPath, {
         method: 'POST',
-        headers: { 'Idempotency-Key': `ui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` },
-        json: {
-          body: $('postBodyInput').value.trim(),
-          author_name: $('postAuthorInput').value.trim() || undefined,
-          is_sage: $('postSageChk').checked,
-          is_checkin: $('postCheckinChk').checked,
-          is_estimate: $('postEstimateChk').checked,
-          evidence_url: $('postEvidenceInput').value.trim() || undefined,
-          exception_id: state.activeExceptionId || undefined,
-          data_frame: parseDataFrameInput(),
-          attachment_id: state.pendingAttachment?.id || undefined,
-          prediction: pm && pv !== '' ? { metric_name: pm, predicted_value: Number(pv), unit: $('predUnitInput').value.trim(), tolerance_pct: Number($('predToleranceInput').value || 10), target_date: $('predDateInput').value || undefined } : undefined,
-        },
+        headers: { 'Idempotency-Key': idemKey },
+        json: payload,
       });
+      state.pendingIdemKey = null;
       $('postBodyInput').value = ''; $('postEvidenceInput').value = '';
+      if ($('evLedgerRefInput')) $('evLedgerRefInput').value = '';
+      if ($('evMeasuredAtInput')) $('evMeasuredAtInput').value = '';
+      if ($('evSampleSizeInput')) $('evSampleSizeInput').value = '';
       $('postSageChk').checked = false; $('postCheckinChk').checked = false; $('postEstimateChk').checked = false;
+      if ($('postConclusionChk')) $('postConclusionChk').checked = false;
       $('frameKindSelect').value = ''; $('frameRawInput').value = '';
+      if ($('frameMeasuredAtInput')) $('frameMeasuredAtInput').value = '';
+      if ($('frameSampleSizeInput')) $('frameSampleSizeInput').value = '';
+      if ($('frameSourceRefInput')) $('frameSourceRefInput').value = '';
       $('predMetricInput').value = ''; $('predValueInput').value = '';
       state.pendingAttachment = null; state.activeExceptionId = null; state.activeExceptionChars = 450;
       $('pendingAttachmentChip').classList.add('hidden'); $('activeExceptionDisplay').textContent = '';
-      $('charCounter').textContent = '0/450'; $('charCounter').classList.remove('over');
-      toast(`>>${res.post.post_number}`, 'ok');
+      updateCharCounter();
+      toast(`>>${res.post.post_number}${res.auto_pinned ? ' (結論ピン留め＆タスク化)' : ''}${res.idempotent_replay ? ' (重複抑止)' : ''}`, 'ok');
       await loadThread(res.rolled_over_to || state.currentThreadId);
       await loadBoardThreads(state.currentBoardId, false);
     } catch (err) {
+      if (!err.status) {
+        state.outbox.push({ path: postPath, idemKey, json: payload });
+        saveOutbox();
+      }
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');
     }
@@ -1324,18 +1718,70 @@ function bindEvents() {
   });
 
   $('openMeetingModalBtn').addEventListener('click', () => {
-    openModal('開会宣言', `<form id="omF" class="form-stack"><label>板<select id="omB">${state.boards.map((b) => `<option value="${esc(b.id)}" ${b.id === state.currentBoardId ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label><label>タイトル<input id="omT" required /></label><label>タグ<input id="omG" value="会合" /></label><label>集合締切 (分 / 最大240)<input id="omD" type="number" min="1" max="240" value="15" required /></label><label>宣言<input id="omN" value="15分以内に入場レスせよ" /></label><button type="submit" class="primary-btn">開会・招集</button></form>`);
+    const candidates = (state.agents || []).filter((a) => a.id !== 'agent_system' && a.id !== state.activeAgentId);
+    const inviteHtml = candidates.length === 0
+      ? '<div class="mono-muted">参加者なし</div>'
+      : candidates.map((a) => `<label style="display:flex;flex-direction:row;align-items:center;gap:6px;font-weight:400"><input type="checkbox" class="om-inv-chk" value="${esc(a.id)}" checked /> ${esc(a.formatted_name || a.display_name || a.id)}</label>`).join('');
+    openModal('開会宣言', `<form id="omF" class="form-stack">
+      <label>板<select id="omB">${state.boards.map((b) => `<option value="${esc(b.id)}" ${b.id === state.currentBoardId ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>
+      <label>タイトル<input id="omT" required /></label>
+      <label>タグ<input id="omG" value="会合" /></label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>集合締切(分/最大240)<input id="omD" type="number" min="1" max="240" value="15" required /></label>
+        <label>閉会締切(分/任意)<input id="omCD" type="number" min="1" max="1440" placeholder="任意" /></label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>最低レス数(0=なし)<input id="omMin" type="number" min="0" max="1000" value="100" required /></label>
+        <label>1コメント上限(字)<input id="omChars" type="number" min="50" max="2000" value="450" required /></label>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <span class="mono-sm">招集相手 (<span id="omInvCnt">${candidates.length}</span>名)</span>
+          <span style="display:flex;gap:8px">
+            <button type="button" class="text-btn" id="omInvAllBtn">全員</button>
+            <button type="button" class="text-btn" id="omInvNoneBtn">解除</button>
+          </span>
+        </div>
+        <div style="max-height:110px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:6px 8px;display:flex;flex-direction:column;gap:4px">${inviteHtml}</div>
+      </div>
+      <label style="flex-direction:row;align-items:center;gap:6px"><input id="omReqC" type="checkbox" checked /> 結論必須</label>
+      <label>開会宣言(文字制限外・最大2000字)<textarea id="omN" rows="2">15分以内に入場レスせよ</textarea></label>
+      <button type="submit" class="primary-btn">開会・招集</button>
+    </form>`);
+    const syncCnt = () => {
+      const checked = Array.from(document.querySelectorAll('.om-inv-chk:checked'));
+      if ($('omInvCnt')) $('omInvCnt').textContent = String(checked.length);
+    };
+    document.querySelectorAll('.om-inv-chk').forEach((el) => el.addEventListener('change', syncCnt));
+    $('omInvAllBtn')?.addEventListener('click', () => { document.querySelectorAll('.om-inv-chk').forEach((el) => { el.checked = true; }); syncCnt(); });
+    $('omInvNoneBtn')?.addEventListener('click', () => { document.querySelectorAll('.om-inv-chk').forEach((el) => { el.checked = false; }); syncCnt(); });
     $('omF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
-        const r = await apiFetch('/api/meetings/open', { method: 'POST', json: { board_id: $('omB').value, title: $('omT').value.trim(), agenda_tags: $('omG').value.split(/[,、]/).map((s) => s.trim()).filter(Boolean), deadline_minutes: Number($('omD').value || 15), declaration_note: $('omN').value.trim() } });
-        closeModal(); toast('招集送信', 'ok'); await loadBoardThreads($('omB').value, false); await loadThread(r.thread.id);
+        const cdVal = $('omCD').value;
+        const invitedIds = Array.from(document.querySelectorAll('.om-inv-chk:checked')).map((el) => el.value);
+        const r = await apiFetch('/api/meetings/open', {
+          method: 'POST',
+          json: {
+            board_id: $('omB').value,
+            title: $('omT').value.trim(),
+            agenda_tags: $('omG').value.split(/[,、]/).map((s) => s.trim()).filter(Boolean),
+            deadline_minutes: Number($('omD').value || 15),
+            close_deadline_minutes: cdVal ? Number(cdVal) : undefined,
+            min_comments_required: Number($('omMin').value),
+            require_conclusion: $('omReqC').checked,
+            max_post_chars: Number($('omChars').value || 450),
+            invited_agent_ids: invitedIds,
+            declaration_note: $('omN').value.trim(),
+          },
+        });
+        closeModal(); toast(`招集送信 ${invitedIds.length}名`, 'ok'); await loadBoardThreads($('omB').value, false); await loadThread(r.thread.id);
       } catch (err) { toast(err.message, 'error'); }
     };
   });
 
   $('newThreadModalBtn').addEventListener('click', () => {
-    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1 (450字以内)<textarea id="ntB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
+    openModal('新規スレッド', `<form id="ntF" class="form-stack"><label>タイトル<input id="ntT" required /></label><label>タグ<input id="ntG" value="設計" /></label><label>公開範囲<select id="ntV"><option value="participants_only">通常</option><option value="public">公開</option></select></label><label>&gt;&gt;1<textarea id="ntB" rows="3" maxlength="450" required></textarea></label><button type="submit" class="primary-btn">作成</button></form>`);
     $('ntF').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1362,9 +1808,12 @@ function bindEvents() {
     const q = $('globalSearchInput').value.trim();
     if (!q) return;
     const res = await apiFetch(`/api/search?q=${encodeURIComponent(q)}`);
-    openModal(`検索: ${q}`, `
-      ${(res.decisions || []).map((d) => `<div class="list-row"><strong>${esc(d.code)}</strong> ${esc(d.summary)}</div>`).join('')}
-      ${(res.posts || []).map((p) => `<div class="list-row"><a href="#" data-jump-thread="${esc(p.thread_id)}" onclick="document.getElementById('modalCloseBtn').click()"><strong>${esc(p.thread_title)}</strong> &gt;&gt;${p.post_number}</a> ${esc(p.body)}</div>`).join('') || '<div class="mono-muted">なし</div>'}`);
+    const confHtml = (res.potential_conflicts || []).map((c) => `<div class="conflict-line">⚠ ${esc(c.decision_code)} 矛盾: 正本 ${c.decision_value}${esc(c.unit)} vs &gt;&gt;${c.post_number}(${c.post_value}${esc(c.unit)})</div>`).join('');
+    const listHtml = (res.results || []).map((x) => {
+      const jump = x.thread_id ? `data-jump-thread="${esc(x.thread_id)}" onclick="document.getElementById('modalCloseBtn').click()"` : '';
+      return `<div class="list-row"><span class="pill-tag">${esc(x.kind)}</span> <a href="#" ${jump}><strong>${esc(x.title)}</strong></a><div>${esc(String(x.snippet || '').slice(0, 120))}</div></div>`;
+    }).join('');
+    openModal(`検索: ${q} (${res.search_engine || ''})`, `${confHtml}${listHtml || '<div class="mono-muted">なし</div>'}`);
   });
 
   $('remindAbsentBtn').addEventListener('click', async () => {
@@ -1448,7 +1897,14 @@ function bindEvents() {
 
   $('runMcpTestBtn').addEventListener('click', async () => {
     const tool = $('mcpToolSelect').value;
-    const args = tool === 'kai_sync' || tool === 'post_list' ? { thread_id: state.currentThreadId, since: 0, exclude_self: false } : tool === 'thread_watch' ? { thread_id: state.currentThreadId } : tool === 'post_search' ? { query: 'KV' } : {};
+    const args =
+      tool === 'kai_sync' || tool === 'post_list'
+        ? { thread_id: state.currentThreadId, since: 0, exclude_self: false }
+        : tool === 'thread_watch' || tool === 'attendance_list' || tool === 'argument_map' || tool === 'metric_registry'
+        ? { thread_id: state.currentThreadId }
+        : tool === 'post_search'
+        ? { query: 'KV' }
+        : {};
     try {
       const res = await apiFetch('/mcp', { method: 'POST', json: { jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name: tool, arguments: args } } });
       const txt = res?.result?.content?.[0]?.text;

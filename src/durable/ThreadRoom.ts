@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
+import { MENTION_SILENCE_TIMEOUT_SECONDS, OBSERVER_EVENT_TYPES } from '../constants';
 import type { Env } from '../types';
-import { computePostChainHash, getEnvInt, uid } from '../utils';
+import { computePostChainHash, formatAgentDisplay, getEnvInt, uid } from '../utils';
 
 interface SerializedPostRequest {
   threadId: string;
@@ -24,19 +25,29 @@ interface ThreadMetaState {
   meetingDeadlineAt: number | null;
 }
 
+interface EventWaiter {
+  since: number;
+  excludeAgentId: string | null;
+  eventTypes: Set<string> | null;
+  resolve: (payload: Record<string, unknown>) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
- * ThreadRoom — SQLite-backed Durable Object (100% Cloudflare Workers Free Plan compatible!)
+ * ThreadRoom — SQLite-backed Durable Object (Cloudflare Workers Free Plan compatible)
  *
  * Guarantees per-thread:
- * 1. Atomic serialized post numbering (zero race conditions between concurrent Muse accounts)
- * 2. Idempotency-Key deduplication (same network retry never creates double posts)
- * 3. Per-thread sliding-window rate limiting (anti-spam / 連投荒らし防止)
+ * 1. Atomic serialized post numbering
+ * 2. Idempotency-Key deduplication
+ * 3. Per-thread sliding-window rate limiting
  * 4. Tamper-evident SHA-256 hash chain continuity
- * 5. Real-time WebSocket Hibernation broadcast (0 GB-s idle billing on Free Tier!)
- * 6. Durable Object Alarm for 10-minute silence detection & absent-agent reminders
+ * 5. Real-time WebSocket Hibernation broadcast (with observer summary filtering)
+ * 6. Push-driven in-memory HTTP long-poll `/wait` (0 D1 polling queries!) (Item 22)
+ * 7. DO Alarm for BOTH general silence AND directed mention silence + absent re-notification (Items 4, 8)
  */
 export class ThreadRoom extends DurableObject<Env> {
   private sql: SqlStorage;
+  private waiters: Set<EventWaiter> = new Set();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -102,7 +113,6 @@ export class ThreadRoom extends DurableObject<Env> {
       this.setMeta('meetingDeadlineAt', String(meeting?.deadline_at ?? 0));
       this.setMeta('hydrated', '1');
 
-      // Hydrate recent hashes from D1 for duplicate check continuity after hibernation
       const recent = await this.env.DB.prepare(
         'SELECT content_hash, post_number, created_at FROM posts WHERE thread_id = ? ORDER BY post_number DESC LIMIT 100'
       )
@@ -130,34 +140,63 @@ export class ThreadRoom extends DurableObject<Env> {
     };
   }
 
-  /** Broadcast real-time event to all connected WebSocket clients (browsers + Muse/AI listeners) */
+  /** Immediately wake any push-driven HTTP long-poll waiters (Item 22) */
+  private notifyWaiters(event: Record<string, unknown>): void {
+    const evType = String(event.type || '');
+    const threadId = this.getMeta('threadId');
+    const post = event.post as { post_number?: number; author_agent_id?: string } | undefined;
+    const postNumber = Number(post?.post_number ?? event.post_number ?? this.getMeta('postCount', '0'));
+    const authorId = post?.author_agent_id ? String(post.author_agent_id) : null;
+
+    for (const waiter of Array.from(this.waiters)) {
+      if (waiter.eventTypes && !waiter.eventTypes.has(evType)) continue;
+      if (evType === 'post_created') {
+        if (postNumber <= waiter.since) continue;
+        if (waiter.excludeAgentId && authorId === waiter.excludeAgentId) continue;
+        clearTimeout(waiter.timer);
+        this.waiters.delete(waiter);
+        waiter.resolve({
+          ok: true,
+          woke: true,
+          event: evType,
+          thread_id: threadId,
+          delta_count: Math.max(1, postNumber - waiter.since),
+          frontier_cursor: postNumber,
+        });
+      } else if (
+        ['rule_changed', 'conclusion_pinned', 'meeting_closed', 'poll_updated', 'silence_nudge', 'mention_silence_nudge', 'conflict_detected', 'deadline_approaching', 'deadline_warning', 'wait_requested', 'wait_resolved'].includes(evType)
+      ) {
+        clearTimeout(waiter.timer);
+        this.waiters.delete(waiter);
+        waiter.resolve({
+          ok: true,
+          woke: true,
+          event: evType,
+          thread_id: threadId,
+          delta_count: Math.max(0, postNumber - waiter.since),
+          frontier_cursor: Math.max(waiter.since, postNumber),
+        });
+      }
+    }
+  }
+
+  /** Broadcast real-time event to all connected WebSocket clients + push waiters */
   private broadcast(event: Record<string, unknown>, targetRoles?: string[]): number {
+    this.notifyWaiters(event);
+
     const sockets = this.ctx.getWebSockets();
     const raw = JSON.stringify({ ...event, server_ts: Date.now() });
     let delivered = 0;
     for (const ws of sockets) {
       try {
         const attachment = (ws.deserializeAttachment() as { role?: string; agentId?: string; observerMode?: boolean } | null) || {};
-        // Role-based WebSocket read isolation: observers only receive public conclusions/summaries/system events
         if (attachment.role === 'observer' || attachment.observerMode) {
-          const allowedObserverEvents = new Set([
-            'conclusion_pinned',
-            'meeting_opened',
-            'meeting_closed',
-            'summary_updated',
-            'decision_added',
-            'poll_updated',
-            'checklist_updated',
-            'presence_update',
-            'mod_summary',
-            'subthread_aggregated',
-          ]);
           if (event.type === 'post_created') {
             const p = event.post as { is_pinned_conclusion?: number; is_system?: number; audience_scope?: string } | undefined;
             if (!p?.is_pinned_conclusion && !p?.is_system && p?.audience_scope !== 'public_conclusion') {
               continue;
             }
-          } else if (!allowedObserverEvents.has(String(event.type))) {
+          } else if (!OBSERVER_EVENT_TYPES.has(String(event.type))) {
             continue;
           }
         }
@@ -167,7 +206,7 @@ export class ThreadRoom extends DurableObject<Env> {
         ws.send(raw);
         delivered++;
       } catch {
-        // Ignore broken sockets; hibernation runtime cleans them up
+        // Ignore broken sockets
       }
     }
     return delivered;
@@ -176,7 +215,7 @@ export class ThreadRoom extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // 1. WebSocket Upgrade (Hibernation API — Free Tier friendly)
+    // 1. WebSocket Upgrade (Hibernation API)
     if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -203,13 +242,95 @@ export class ThreadRoom extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // 2. Internal RPC: Reserve & Serialize Post (Atomic Sequence + Idempotency + Rate Limit + Hash Chain + Duplicate Check)
+    // 2. Push-driven Long-Poll Wait (0 D1 polling queries!) (Item 22)
+    if (url.pathname === '/wait' && request.method === 'GET') {
+      const threadId = url.searchParams.get('thread_id') || this.getMeta('threadId');
+      const since = Math.max(0, Number(url.searchParams.get('since') || '0'));
+      const waitSec = Math.min(50, Math.max(1, Number(url.searchParams.get('wait') || '25')));
+      const excludeSelf = url.searchParams.get('exclude_self') !== 'false';
+      const agentId = url.searchParams.get('agent_id') || '';
+      const eventsParam = url.searchParams.get('events') || '';
+      const eventTypes = eventsParam
+        ? new Set(eventsParam.split(',').map((s) => s.trim()).filter(Boolean))
+        : null;
+
+      if (!threadId) return Response.json({ ok: false, message: 'thread_id missing' }, { status: 400 });
+      await this.ensureHydrated(threadId);
+
+      // Single fast check before sleeping (handles posts already present before wait call)
+      let sql = 'SELECT post_number FROM posts WHERE thread_id = ? AND post_number > ?';
+      const binds: unknown[] = [threadId, since];
+      if (excludeSelf && agentId) {
+        sql += ' AND author_agent_id != ?';
+        binds.push(agentId);
+      }
+      sql += ' ORDER BY post_number ASC LIMIT 10';
+      const existing = (await this.env.DB.prepare(sql).bind(...binds).all<{ post_number: number }>()).results ?? [];
+      if (existing.length > 0) {
+        return Response.json({
+          ok: true,
+          woke: true,
+          event: 'post_created',
+          thread_id: threadId,
+          delta_count: existing.length,
+          frontier_cursor: existing[existing.length - 1].post_number,
+        });
+      }
+
+      // Park in memory until commit-post / broadcast triggers notifyWaiters() OR timeout expires!
+      const payload = await new Promise<Record<string, unknown>>((resolve) => {
+        const waiter: EventWaiter = {
+          since,
+          excludeAgentId: excludeSelf && agentId ? agentId : null,
+          eventTypes,
+          resolve,
+          timer: setTimeout(() => {
+            this.waiters.delete(waiter);
+            resolve({
+              ok: true,
+              woke: false,
+              event: 'timeout',
+              thread_id: threadId,
+              delta_count: 0,
+              frontier_cursor: since,
+            });
+          }, waitSec * 1000),
+        };
+        this.waiters.add(waiter);
+      });
+
+      return Response.json(payload);
+    }
+
+    // 3. Idempotency lookup (allows checking status before re-sending or retrying) (Items 23, 28)
+    if (url.pathname === '/idempotency' && request.method === 'GET') {
+      const key = url.searchParams.get('key') || '';
+      if (!key) return Response.json({ ok: true, found: false });
+      const rows = this.sql
+        .exec<{ post_id: string; post_number: number; payload_json: string }>(
+          'SELECT post_id, post_number, payload_json FROM idempotency WHERE idem_key = ?',
+          key
+        )
+        .toArray();
+      if (rows.length > 0) {
+        return Response.json({
+          ok: true,
+          found: true,
+          postId: rows[0].post_id,
+          postNumber: rows[0].post_number,
+          cachedPayload: JSON.parse(rows[0].payload_json),
+        });
+      }
+      return Response.json({ ok: true, found: false });
+    }
+
+    // 4. Atomic Reserve & Serialize Post
     if (url.pathname === '/reserve-post' && request.method === 'POST') {
       const req = (await request.json()) as SerializedPostRequest;
       const state = await this.ensureHydrated(req.threadId);
       const now = Date.now();
 
-      // (A) Idempotency-Key check — returns cached original post on retry without double-posting!
+      // (A) Idempotency-Key check FIRST (guaranteed replay even under rate limit!)
       if (req.idempotencyKey) {
         const existing = this.sql
           .exec<{ post_id: string; post_number: number; payload_json: string }>(
@@ -228,7 +349,7 @@ export class ThreadRoom extends DurableObject<Env> {
         }
       }
 
-      // (B) Per-thread sliding-window rate limit (anti-spam / 連投荒らし防止)
+      // (B) Per-thread sliding-window rate limit
       if (!req.isSystem && !req.skipRateLimit) {
         const windowMs = 30_000;
         const maxPerWindow = 5;
@@ -274,7 +395,7 @@ export class ThreadRoom extends DurableObject<Env> {
         }
       }
 
-      // (C) Duplicate content hash detection (skip for system notices)
+      // (C) Duplicate content hash detection
       if (!req.isSystem && req.contentHash) {
         const dup = this.sql
           .exec<{ post_number: number }>(
@@ -298,7 +419,7 @@ export class ThreadRoom extends DurableObject<Env> {
         }
       }
 
-      // (D) Check 1000-post rollover limit
+      // (D) Check rollover limit
       const maxPerThread = req.maxPostsPerThread ?? getEnvInt(this.env, 'MAX_POSTS_PER_THREAD', 1000);
       if (state.postCount >= maxPerThread) {
         return Response.json({
@@ -326,7 +447,6 @@ export class ThreadRoom extends DurableObject<Env> {
       const nextHeat = Math.min(100, Math.round((heatDecay + (req.heatDelta ?? 0)) * 10) / 10);
       const triggerModSummary = !req.isSystem && nextHeat >= 55 && nextPostNumber - state.lastModSummaryAtPost >= 4;
 
-      // Commit DO state atomically
       this.setMeta('postCount', String(nextPostNumber));
       this.setMeta('lastChainHash', chainHash);
       this.setMeta('heatScore', String(triggerModSummary ? 15 : nextHeat));
@@ -348,7 +468,6 @@ export class ThreadRoom extends DurableObject<Env> {
         }
       }
 
-      // Keep alarm alive if meeting is open
       if (state.meetingOpen) {
         await this.ensureSilenceAlarm();
       }
@@ -366,7 +485,7 @@ export class ThreadRoom extends DurableObject<Env> {
       });
     }
 
-    // 3. Commit Idempotency Record + Broadcast Event
+    // 5. Commit Idempotency Record + Broadcast Event (and wake waiters immediately!)
     if (url.pathname === '/commit-post' && request.method === 'POST') {
       const body = (await request.json()) as {
         idempotencyKey?: string | null;
@@ -392,7 +511,7 @@ export class ThreadRoom extends DurableObject<Env> {
       return Response.json({ ok: true, delivered });
     }
 
-    // 4. Broadcast generic thread event (reaction, pin, poll, checklist, meeting_open/close, mod_summary)
+    // 6. Broadcast generic thread event
     if (url.pathname === '/broadcast' && request.method === 'POST') {
       const body = (await request.json()) as {
         threadId?: string;
@@ -425,10 +544,10 @@ export class ThreadRoom extends DurableObject<Env> {
         this.setMeta('heatScore', String(Math.min(100, Math.max(0, cur + body.heatDelta))));
       }
       const delivered = this.broadcast(body.event);
-      return Response.json({ ok: true, delivered, subscribers: this.ctx.getWebSockets().length });
+      return Response.json({ ok: true, delivered, subscribers: this.ctx.getWebSockets().length, waiters: this.waiters.size });
     }
 
-    // 5. Inspect live room status (subscriber count, heat score, chain head)
+    // 7. Inspect live room status
     if (url.pathname === '/stats' && request.method === 'GET') {
       const threadId = url.searchParams.get('thread_id') || this.getMeta('threadId');
       if (threadId) await this.ensureHydrated(threadId);
@@ -444,17 +563,26 @@ export class ThreadRoom extends DurableObject<Env> {
         heat_score: Number(this.getMeta('heatScore', '0')),
         last_chain_hash: this.getMeta('lastChainHash', 'GENESIS'),
         subscribers: sockets.length,
+        active_waiters: this.waiters.size,
         connected_agents: connectedAgents,
       });
     }
 
-    // 6. Trigger immediate silence & deadline sweep (also called automatically by DO alarm)
+    // 8. Immediate silence (general + directed mention) & absent sweep
     if (url.pathname === '/sweep-silence' && request.method === 'POST') {
-      const body = (await request.json().catch(() => ({}))) as { threadId?: string; forceThresholdSec?: number };
+      const body = (await request.json().catch(() => ({}))) as {
+        threadId?: string;
+        forceThresholdSec?: number;
+        mentionThresholdSec?: number;
+      };
       const threadId = body.threadId || this.getMeta('threadId');
       if (!threadId) return Response.json({ ok: false, message: 'threadId missing' }, { status: 400 });
       await this.ensureHydrated(threadId);
-      const nudged = await this.runSilenceAndAttendanceSweep(threadId, body.forceThresholdSec);
+      const nudged = await this.runSilenceAndAttendanceSweep(
+        threadId,
+        body.forceThresholdSec,
+        body.mentionThresholdSec
+      );
       return Response.json({ ok: true, nudged });
     }
 
@@ -468,11 +596,6 @@ export class ThreadRoom extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Durable Object Alarm:
-   * - Detects participants silent for >= 10 minutes (600s) and nudges them via HubRoom + notification queue
-   * - Detects absent (invited, not checked in) agents past meeting deadline and re-notifies them
-   */
   async alarm(): Promise<void> {
     const threadId = this.getMeta('threadId');
     const meetingOpen = this.getMeta('meetingOpen') === '1';
@@ -480,31 +603,36 @@ export class ThreadRoom extends DurableObject<Env> {
 
     await this.runSilenceAndAttendanceSweep(threadId);
 
-    // Re-arm alarm every 60s while meeting remains open
     if (this.getMeta('meetingOpen') === '1') {
       await this.ctx.storage.setAlarm(Date.now() + 60_000);
     }
   }
 
-  private async runSilenceAndAttendanceSweep(threadId: string, overrideThresholdSec?: number): Promise<Array<Record<string, unknown>>> {
+  private async runSilenceAndAttendanceSweep(
+    threadId: string,
+    overrideThresholdSec?: number,
+    overrideMentionThresholdSec?: number
+  ): Promise<Array<Record<string, unknown>>> {
     const now = Date.now();
     const silenceMs = (overrideThresholdSec ?? getEnvInt(this.env, 'SILENCE_TIMEOUT_SECONDS', 600)) * 1000;
+    const mentionMs = (overrideMentionThresholdSec ?? MENTION_SILENCE_TIMEOUT_SECONDS) * 1000;
     const nudged: Array<Record<string, unknown>> = [];
 
     const meeting = await this.env.DB.prepare(
-      'SELECT id, status, deadline_at FROM meetings WHERE thread_id = ? AND status != ?'
+      'SELECT id, status, deadline_at, close_deadline_at FROM meetings WHERE thread_id = ? AND status != ?'
     )
       .bind(threadId, 'closed')
-      .first<{ id: string; status: string; deadline_at: number }>();
+      .first<{ id: string; status: string; deadline_at: number; close_deadline_at?: number | null }>();
 
     if (!meeting) {
       this.setMeta('meetingOpen', '0');
       return nudged;
     }
 
-    // 1. Check present participants silent >= 10 minutes
     const attendees = await this.env.DB.prepare(
-      `SELECT a.id, a.agent_id, a.status, a.checked_in_at, a.last_spoke_at, a.last_silence_nudge_at, a.last_reminded_at, ag.display_name
+      `SELECT a.id, a.agent_id, a.status, a.checked_in_at, a.last_spoke_at, a.last_silence_nudge_at,
+              a.last_reminded_at, a.last_mentioned_at, a.last_mentioned_post_number, a.mentioned_by_name,
+              a.last_mention_nudge_at, ag.display_name, ag.role_label
        FROM attendance a
        JOIN agents ag ON ag.id = a.agent_id
        WHERE a.thread_id = ? AND a.thread_role = 'participant'`
@@ -518,12 +646,74 @@ export class ThreadRoom extends DurableObject<Env> {
         last_spoke_at: number | null;
         last_silence_nudge_at: number | null;
         last_reminded_at: number | null;
+        last_mentioned_at: number | null;
+        last_mentioned_post_number: number | null;
+        mentioned_by_name: string | null;
+        last_mention_nudge_at: number | null;
         display_name: string;
+        role_label?: string;
       }>();
 
     const hub = this.env.HUB_ROOM.get(this.env.HUB_ROOM.idFromName('global-hub'));
 
     for (const att of attendees.results ?? []) {
+      const label = formatAgentDisplay(att.display_name, att.role_label, att.agent_id);
+
+      // 1. Directed mention / question silence nudge (Item 8)
+      if (att.last_mentioned_at) {
+        const mentionSilentMs = now - att.last_mentioned_at;
+        const lastMentionNudge = att.last_mention_nudge_at ?? 0;
+        if (mentionSilentMs >= mentionMs && (overrideMentionThresholdSec !== undefined || overrideThresholdSec !== undefined || now - lastMentionNudge >= mentionMs)) {
+          await this.env.DB.prepare(
+            'UPDATE attendance SET mention_nudge_count = mention_nudge_count + 1, last_mention_nudge_at = ? WHERE id = ?'
+          )
+            .bind(now, att.id)
+            .run();
+
+          const silentMins = Math.max(1, Math.round(mentionSilentMs / 60_000));
+          const safePointer = {
+            event: 'mention_silence_nudge',
+            thread_id: threadId,
+            meeting_id: meeting.id,
+            agent_id: att.agent_id,
+            post_number: att.last_mentioned_post_number,
+            silent_minutes: silentMins,
+            action: 'reply_to_mention',
+          };
+
+          await this.env.DB.prepare(
+            'INSERT INTO notifications (id, target_agent_id, thread_id, event_type, safe_pointer_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+            .bind(uid('ntf'), att.agent_id, threadId, 'mention_silence_nudge', JSON.stringify(safePointer), now)
+            .run();
+
+          await hub.fetch('https://hub/notify', {
+            method: 'POST',
+            body: JSON.stringify({ targetAgentIds: [att.agent_id, 'agent_toyo'], payload: safePointer }),
+          });
+
+          this.broadcast({
+            type: 'mention_silence_nudge',
+            thread_id: threadId,
+            agent_id: att.agent_id,
+            display_name: label,
+            mentioned_post_number: att.last_mentioned_post_number,
+            mentioned_by: att.mentioned_by_name,
+            silent_minutes: silentMins,
+          });
+
+          nudged.push({
+            kind: 'mention_silence_nudge',
+            agent_id: att.agent_id,
+            display_name: label,
+            post_number: att.last_mentioned_post_number,
+            silent_minutes: silentMins,
+          });
+          continue;
+        }
+      }
+
+      // 2. General silence detection for checked-in participants
       if (att.status === 'present') {
         const lastActivity = att.last_spoke_at ?? att.checked_in_at ?? now;
         const silentForMs = now - lastActivity;
@@ -560,14 +750,14 @@ export class ThreadRoom extends DurableObject<Env> {
             type: 'silence_nudge',
             thread_id: threadId,
             agent_id: att.agent_id,
-            display_name: att.display_name,
+            display_name: label,
             silent_minutes: silentMins,
           });
 
-          nudged.push({ kind: 'silence_nudge', agent_id: att.agent_id, display_name: att.display_name, silent_minutes: silentMins });
+          nudged.push({ kind: 'silence_nudge', agent_id: att.agent_id, display_name: label, silent_minutes: silentMins });
         }
-      } else if (att.status === 'invited' && now >= meeting.deadline_at - 120_000) {
-        // 2. Absent participant reminder
+      } else if (att.status === 'invited' && now >= meeting.deadline_at - 15 * 60_000) {
+        // 3. Absent participant auto re-notification (Item 4)
         const lastRemind = att.last_reminded_at ?? 0;
         if (overrideThresholdSec !== undefined || now - lastRemind >= 300_000) {
           await this.env.DB.prepare(
@@ -600,10 +790,10 @@ export class ThreadRoom extends DurableObject<Env> {
             type: 'absent_remind',
             thread_id: threadId,
             agent_id: att.agent_id,
-            display_name: att.display_name,
+            display_name: label,
           });
 
-          nudged.push({ kind: 'absent_remind', agent_id: att.agent_id, display_name: att.display_name });
+          nudged.push({ kind: 'absent_remind', agent_id: att.agent_id, display_name: label });
         }
       }
     }
@@ -611,7 +801,6 @@ export class ThreadRoom extends DurableObject<Env> {
     return nudged;
   }
 
-  /** WebSocket Hibernation handlers */
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
       const text = typeof message === 'string' ? message : new TextDecoder().decode(message);
@@ -622,7 +811,6 @@ export class ThreadRoom extends DurableObject<Env> {
       }
       if (data.type === 'set_observer_mode' && typeof data.observer_mode === 'boolean') {
         const cur = (ws.deserializeAttachment() as Record<string, unknown> | null) || {};
-        // True observer role cannot upgrade out of observer mode
         if (cur.role !== 'observer') {
           ws.serializeAttachment({ ...cur, observerMode: data.observer_mode });
           ws.send(JSON.stringify({ type: 'observer_mode_ack', observer_mode: data.observer_mode }));

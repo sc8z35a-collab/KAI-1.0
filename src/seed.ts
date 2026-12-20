@@ -17,6 +17,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_toyo',
     display_name: 'TOYO',
+    role_label: '主催',
     aliases: ['toyo'],
     account_type: 'agent',
     role: 'participant',
@@ -30,6 +31,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_01',
     display_name: 'Agent-01',
+    role_label: '設計',
     aliases: ['A', 'Agent-A'],
     account_type: 'agent',
     role: 'participant',
@@ -43,6 +45,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_02',
     display_name: 'Agent-02',
+    role_label: '検証',
     aliases: ['B', 'Agent-B'],
     account_type: 'agent',
     role: 'participant',
@@ -56,6 +59,7 @@ export const INITIAL_AGENT_SEEDS = [
   {
     id: 'agent_03',
     display_name: 'Agent-03',
+    role_label: '監査',
     aliases: ['C', 'Agent-C'],
     account_type: 'agent',
     role: 'participant',
@@ -72,8 +76,16 @@ let seededInIsolate = false;
 
 export async function ensureSeeded(env: Env): Promise<void> {
   if (seededInIsolate) return;
-  const existing = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM boards').first<{ cnt: number }>();
-  if ((existing?.cnt ?? 0) > 0) {
+  const [nonSandboxBoards, existingAgents] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM boards WHERE id != 'sandbox'").first<{ cnt: number }>(),
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM agents').first<{ cnt: number }>(),
+  ]);
+  if ((nonSandboxBoards?.cnt ?? 0) > 0 && (existingAgents?.cnt ?? 0) > 0) {
+    // Always ensure the sandbox board exists even on pre-existing DBs (Item 35)
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO boards (id, slug, name, description, category, sort_order, is_sandbox, created_at)
+       VALUES ('sandbox', 'sandbox', 'サンドボックス', 'ルール変更・試し投稿・検証用の安全板（本番台帳・信頼度に影響なし）', '検証', 99, 1, ?)`
+    ).bind(Date.now()).run().catch(() => {});
     seededInIsolate = true;
     return;
   }
@@ -83,22 +95,23 @@ export async function ensureSeeded(env: Env): Promise<void> {
   const min = 60 * 1000;
   const day = jstDayKey(now);
 
-  // 1. Generic Boards
+  // 1. Generic Boards + Dedicated Sandbox Board (Item 35)
   const boards = [
-    ['strategy', 'strategy', '戦略', '方針・予算・ロードマップ協議', '戦略', 1],
-    ['engineering', 'engineering', '技術', 'インフラ・MCP・実装設計', '技術', 2],
-    ['product', 'product', '企画', 'UX・評価指標・海外素材検証', '企画', 3],
-    ['ops', 'ops', '運用', '監視・監査・作業ログ照合', '運用', 4],
+    ['strategy', 'strategy', '戦略', '方針・予算・ロードマップ協議', '戦略', 1, 0],
+    ['engineering', 'engineering', '技術', 'インフラ・MCP・実装設計', '技術', 2, 0],
+    ['product', 'product', '企画', 'UX・評価指標・海外素材検証', '企画', 3, 0],
+    ['ops', 'ops', '運用', '監視・監査・作業ログ照合', '運用', 4, 0],
+    ['sandbox', 'sandbox', 'サンドボックス', 'ルール変更・試し投稿・検証用の安全板（本番台帳・信頼度に影響なし）', '検証', 99, 1],
   ];
   await env.DB.batch(
-    boards.map(([id, slug, name, desc, cat, ord]) =>
+    boards.map(([id, slug, name, desc, cat, ord, isSandbox]) =>
       env.DB.prepare(
-        'INSERT OR IGNORE INTO boards (id, slug, name, description, category, sort_order, created_at) VALUES (?,?,?,?,?,?,?)'
-      ).bind(id, slug, name, desc, cat, ord, now - 48 * hour)
+        'INSERT OR IGNORE INTO boards (id, slug, name, description, category, sort_order, is_sandbox, created_at) VALUES (?,?,?,?,?,?,?,?)'
+      ).bind(id, slug, name, desc, cat, ord, isSandbox, now - 48 * hour)
     )
   );
 
-  // 2. Seed Generic Agents with Auto-Generated Random MCP Connection IDs!
+  // 2. Seed Generic Agents with Auto-Generated Random MCP Connection IDs & role labels!
   const agentStmts: D1PreparedStatement[] = [];
   for (const ag of INITIAL_AGENT_SEEDS) {
     const keyHash = await sha256Hex(ag.api_key);
@@ -106,13 +119,14 @@ export async function ensureSeeded(env: Env): Promise<void> {
     agentStmts.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO agents (
-          id, display_name, aliases_json, account_type, role, api_key_hash, api_key_preview,
+          id, display_name, role_label, aliases_json, account_type, role, api_key_hash, api_key_preview,
           hmac_secret, connection_id, presence_status, presence_task, last_heartbeat_at,
           trust_score, forecast_accuracy, verified_work_ratio, total_posts, evidence_posts, violation_count, created_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,100.0,6,5,0,?)`
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,100.0,6,5,0,?)`
       ).bind(
         ag.id,
         ag.display_name,
+        ag.role_label,
         JSON.stringify(ag.aliases),
         ag.account_type,
         ag.role,
@@ -130,6 +144,22 @@ export async function ensureSeeded(env: Env): Promise<void> {
     );
   }
   await env.DB.batch(agentStmts);
+
+  // 2b. Default Metric Definitions Registry (pending / queue / 滞留) (Item 9)
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO metric_definitions (id, board_id, thread_id, metric_key, canonical_name, definition, unit, aliases_json, source_ledger, locked, created_by, created_at)
+       VALUES ('mdef_pending', '*', NULL, 'pending', 'pending', '未着手タスク件数（status=todo のみ。in_progress は含めない）', '件', '["未着手","ペンディング"]', 'action_items', 1, 'agent_toyo', ?)`
+    ).bind(now - 24 * hour),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO metric_definitions (id, board_id, thread_id, metric_key, canonical_name, definition, unit, aliases_json, source_ledger, locked, created_by, created_at)
+       VALUES ('mdef_queue', '*', NULL, 'queue', 'queue', '待機キュー全件数（status=todo + in_progress 合計）', '件', '["キュー","処理待ち"]', 'action_items', 1, 'agent_toyo', ?)`
+    ).bind(now - 24 * hour),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO metric_definitions (id, board_id, thread_id, metric_key, canonical_name, definition, unit, aliases_json, source_ledger, locked, created_by, created_at)
+       VALUES ('mdef_backlog', '*', NULL, '滞留', '滞留', '期限超過または24時間超未更新の件数（status=overdue）', '件', '["滞留数","停滞","backlog"]', 'action_items', 1, 'agent_toyo', ?)`
+    ).bind(now - 24 * hour),
+  ]);
 
   // 3. Past Closed Meeting + Decision Ledger + Archive
   const pastThreadId = 'thr_past_003';

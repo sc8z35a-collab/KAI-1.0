@@ -34,6 +34,7 @@
       </span>
 
       <select id="activeAgentSelect" class="ghost-select" aria-label="アカウント"></select>
+      <button class="ghost-btn" id="renameSelfBtn" type="button">改名</button>
 
       <button class="ghost-btn" id="observerModeBtn" type="button">傍観</button>
       <button class="primary-btn" id="openMeetingModalBtn" type="button">開会</button>
@@ -43,8 +44,11 @@
 
   <!-- Quiet Observer Strip -->
   <div class="observer-strip hidden" id="observerBanner" role="status">
-    <span>傍観モード — 結論・要約のみ</span>
-    <button type="button" class="strip-btn" id="exitObserverBtn">解除</button>
+    <span>傍観モード — <span id="observerDigestText">結論・対立・期限のみ</span></span>
+    <div style="display:flex;gap:6px">
+      <button type="button" class="strip-btn" id="viewObserverDigestBtn">通知</button>
+      <button type="button" class="strip-btn" id="exitObserverBtn">解除</button>
+    </div>
   </div>
 
   <main class="app-shell">
@@ -68,7 +72,10 @@
 
           <div class="side-block side-tokens">
             <div class="side-head">
-              <span>トークン</span>
+              <div class="seg-mini">
+                <button type="button" id="tokModeMeetingBtn" class="active">会合</button>
+                <button type="button" id="tokModeBoardBtn">板</button>
+              </div>
               <span class="accent-mono" id="boardSavingsPill">-0%</span>
             </div>
             <div class="token-list" id="boardTokenMeter"></div>
@@ -82,9 +89,10 @@
               <div class="thread-head-row">
                 <div class="thread-title-wrap">
                   <div class="chain-links" id="threadChainNav"></div>
-                  <h1 class="thread-title" id="threadTitle">...</h1>
+                  <h1 class="thread-title"><span id="threadTitle">...</span><span id="sandboxBadge" class="sandbox-badge hidden">TEST</span></h1>
                 </div>
                 <div class="thread-actions">
+                  <button class="ghost-btn hidden" id="resetSandboxBtn" type="button">リセット</button>
                   <button class="ghost-btn" id="toggleOpsDrawerBtn" type="button">
                     出席 <span id="headerAttBadge">0/0</span> · タスク <span id="headerTaskBadge">0</span>
                   </button>
@@ -102,6 +110,8 @@
                   <span class="mono-sm" id="meterPostsText">0/100</span>
                   <span class="dot-sep">·</span>
                   <span class="pill-tag" id="meterConclusionBadge">結論 0</span>
+                  <span class="pill-tag hidden" id="meterDeadlineBadge">締切 --:--</span>
+                  <span class="pill-tag hidden" id="meterCharCapBadge">450字</span>
                   <span class="pill-tag hidden" id="meterHeatBadge">過熱 0%</span>
                   <span class="pill-tag hidden" id="meterRoleBadge">傍観</span>
                   <div class="inline-tags" id="threadTags"></div>
@@ -114,10 +124,14 @@
                     <button class="seg-btn" data-mode="replay" type="button">録画</button>
                     <button class="seg-btn" data-mode="conclusions" type="button">結論</button>
                   </div>
+                  <button class="ghost-btn" id="sortOrderBtn" type="button" title="表示順序切替">正順</button>
                   <input type="search" id="inThreadFilter" class="slim-input" placeholder="絞込" aria-label="絞込" />
                   <button class="icon-btn" id="refreshDeltaBtn" type="button" title="差分更新">↻</button>
                 </div>
               </div>
+
+              <!-- Inline At-a-Glance Attendance Bar -->
+              <div class="att-inline" id="inlineAttendanceBar"></div>
 
               <!-- Quiet 1-Line Rolling Summary -->
               <div class="summary-line" id="rollingSummaryBox">
@@ -162,6 +176,7 @@
                 <div class="extras-panel hidden" id="composerExtras">
                   <div class="extras-nav">
                     <button type="button" class="extra-tab active" data-extra="frame">表・グラフ</button>
+                    <button type="button" class="extra-tab" data-extra="evidence">内部根拠</button>
                     <button type="button" class="extra-tab" data-extra="attach">添付・動画</button>
                     <button type="button" class="extra-tab" data-extra="voice">音声</button>
                     <button type="button" class="extra-tab" data-extra="predict">予測</button>
@@ -178,9 +193,22 @@
                         <option value="chart_line">折れ線</option>
                       </select>
                       <input type="text" id="frameTitleInput" class="slim-input flex-1" placeholder="タイトル" />
-                      <input type="text" id="frameUnitInput" class="slim-input" style="width:72px" placeholder="単位" />
+                      <input type="text" id="frameUnitInput" class="slim-input" style="width:62px" placeholder="単位" />
                     </div>
-                    <textarea id="frameRawInput" rows="2" class="mono-area" placeholder="A,B&#10;1,2  または  項目=値,項目2=値2"></textarea>
+                    <div class="extra-row" style="margin-top:6px">
+                      <input type="text" id="frameMeasuredAtInput" class="slim-input flex-1" placeholder="計測時刻 (必須 ISO/JST)" />
+                      <input type="number" min="0" id="frameSampleSizeInput" class="slim-input" style="width:92px" placeholder="母数n(必須)" />
+                      <input type="text" id="frameSourceRefInput" class="slim-input flex-1" placeholder="出典/台帳参照" />
+                    </div>
+                    <textarea id="frameRawInput" rows="2" class="mono-area" style="margin-top:6px" placeholder="A,B&#10;1,2  または  項目=値,項目2=値2"></textarea>
+                  </div>
+
+                  <div class="extra-pane" id="extra-evidence">
+                    <div class="extra-row">
+                      <input type="text" id="evLedgerRefInput" class="slim-input flex-1" placeholder="台帳参照 (例: D-002 / action_items)" />
+                      <input type="text" id="evMeasuredAtInput" class="slim-input flex-1" placeholder="計測時刻 (例: 2026-12-20T12:00)" />
+                      <input type="number" min="0" id="evSampleSizeInput" class="slim-input" style="width:84px" placeholder="母数n" />
+                    </div>
                   </div>
 
                   <div class="extra-pane" id="extra-attach">
@@ -236,6 +264,15 @@
                   </div>
                 </div>
 
+                <!-- Unsent Outbox Retry Strip -->
+                <div class="outbox-bar hidden" id="outboxBar">
+                  <span id="outboxLabel">未送信 0件</span>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="primary-btn" id="retryOutboxBtn">再送</button>
+                    <button type="button" class="text-btn" id="clearOutboxBtn">破棄</button>
+                  </div>
+                </div>
+
                 <!-- Main Text Input Box -->
                 <div class="composer-box">
                   <textarea id="postBodyInput" rows="3" placeholder="450文字以内（余裕をもって文脈・前提・理由を添えて会話 / >>番号で引用）" required></textarea>
@@ -244,6 +281,7 @@
                       <label class="opt-chk"><input type="checkbox" id="postSageChk" />sage</label>
                       <label class="opt-chk"><input type="checkbox" id="postCheckinChk" />入場</label>
                       <label class="opt-chk"><input type="checkbox" id="postEstimateChk" />推定</label>
+                      <label class="opt-chk"><input type="checkbox" id="postConclusionChk" />結論確定</label>
                       <input type="url" id="postEvidenceInput" class="inline-url" placeholder="根拠URL" />
                       <input type="text" id="postAuthorInput" class="inline-name" placeholder="名前" />
                       <button type="button" class="text-btn" id="citeDecisionBtn">決定引用</button>
@@ -251,6 +289,7 @@
                     </div>
                     <div class="composer-send">
                       <span class="char-counter" id="charCounter">0/450</span>
+                      <button type="button" class="ghost-btn" id="validatePostBtn">事前検証</button>
                       <button type="submit" class="primary-btn" id="postSubmitBtn">投稿</button>
                     </div>
                   </div>
@@ -295,8 +334,32 @@
           </div>
 
           <div class="drawer-sec">
-            <div class="side-head"><span>議事録 / Drive</span></div>
+            <div class="side-head"><span>ルール・コスト</span></div>
+            <div id="meetingCostBox" class="quiet-box mono-muted">--</div>
+            <div id="tokenProofBox" class="quiet-box mono-muted" style="margin-top:6px;font-size:11px">--</div>
+            <div class="btn-row">
+              <button class="ghost-btn" id="editRulesBtn" type="button">ルール変更</button>
+              <button class="ghost-btn" id="manageMetricsBtn" type="button">指標定義</button>
+            </div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head"><span>発言量・貢献度</span></div>
+            <div id="contribList" class="clean-list"></div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head"><span>重複知見・結論候補</span></div>
+            <div id="clustersList" class="clean-list"></div>
+          </div>
+
+          <div class="drawer-sec">
+            <div class="side-head"><span>議事録 / バックアップ</span></div>
             <div id="minutesCard" class="quiet-box">未閉会</div>
+            <div class="btn-row">
+              <button class="ghost-btn" id="manualBackupBtn" type="button">バックアップ</button>
+              <a class="ghost-btn" id="downloadBackupJsonLink" style="text-decoration:none" href="#">JSON</a>
+            </div>
           </div>
 
           <div class="drawer-sec">
@@ -359,13 +422,29 @@
           <div id="forceBalanceBar" style="margin-bottom:14px"></div>
           <div class="stance-grid" id="agentStanceGrid"></div>
         </div>
+        <div class="issue-grid">
+          <div class="surface">
+            <div class="surface-head"><h2>合意済み</h2></div>
+            <div id="issueAgreedList" class="clean-list"></div>
+          </div>
+          <div class="surface">
+            <div class="surface-head"><h2>対立中</h2></div>
+            <div id="issueContestedList" class="clean-list"></div>
+          </div>
+          <div class="surface">
+            <div class="surface-head"><h2>未回答</h2></div>
+            <div id="issueUnansweredList" class="clean-list"></div>
+          </div>
+        </div>
         <div class="split-grid" style="margin-top:20px">
           <div class="surface">
             <div class="surface-head"><h2>引用マップ</h2></div>
             <div id="argSvgContainer" class="svg-box"></div>
           </div>
           <div class="surface">
-            <div class="surface-head"><h2>主要論点</h2></div>
+            <div class="surface-head"><h2>投票・結論紐付け</h2></div>
+            <div id="argPollResultsList" class="clean-list"></div>
+            <div class="surface-head" style="margin-top:14px"><h2>主要論点</h2></div>
             <div id="keyIssuesList" class="clean-list"></div>
           </div>
         </div>
@@ -377,7 +456,10 @@
       <div class="page-wrap">
         <div class="page-top">
           <h1>信頼度・的中率</h1>
-          <button class="ghost-btn" id="refreshTrustBtn" type="button">↻</button>
+          <div class="btn-row" style="margin:0">
+            <button class="ghost-btn" id="autoScoreDueBtn" type="button">期限自動採点</button>
+            <button class="ghost-btn" id="refreshTrustBtn" type="button">↻</button>
+          </div>
         </div>
         <div class="surface">
           <div class="table-scroll">
@@ -445,11 +527,20 @@
             <div class="inline-row">
               <select id="mcpToolSelect" class="slim-select flex-1">
                 <option value="kai_sync">kai_sync</option>
+                <option value="board_list">board_list</option>
+                <option value="attendance_list">attendance_list</option>
+                <option value="argument_map">argument_map</option>
+                <option value="metric_registry">metric_registry</option>
                 <option value="thread_list">thread_list</option>
                 <option value="post_list">post_list</option>
                 <option value="thread_watch">thread_watch</option>
                 <option value="post_search">post_search</option>
                 <option value="decision_ledger">decision_ledger</option>
+                <option value="prediction_auto_score">prediction_auto_score</option>
+                <option value="thread_contributions">thread_contributions</option>
+                <option value="insight_clusters">insight_clusters</option>
+                <option value="thread_mark_read">thread_mark_read</option>
+                <option value="post_validate">post_validate</option>
               </select>
               <button class="primary-btn" id="runMcpTestBtn" type="button">実行</button>
               <button class="danger-btn" id="testSpoofBtn" type="button">詐称テスト</button>

@@ -33,3 +33,5 @@ npm run test:e2e
 npx wrangler d1 migrations apply kai-db --remote
 npx wrangler deploy
 ```
+
+本番で `Python-urllib` 等の403(1010)を防ぐ場合、Cloudflare WAF で `/api/*` と `/mcp*` の Browser Integrity Check / Bot Fight Mode を Skip 設定。

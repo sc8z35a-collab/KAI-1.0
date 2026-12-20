@@ -34,10 +34,19 @@ export interface Env {
   GOOGLE_DRIVE_FOLDER_ID?: string;
 }
 
+export interface NextActionHint {
+  tool?: string;
+  endpoint?: string;
+  method?: string;
+  params?: Record<string, unknown>;
+  note: string;
+}
+
 export interface AuthContext {
   authenticated: boolean;
   agentId: string | null;
   displayName: string | null;
+  roleLabel?: string;
   role: AgentRole | 'anon';
   authMethod: AuthMethod;
   signatureVerified: boolean;
@@ -48,6 +57,8 @@ export interface AuthContext {
 export interface AgentRow {
   id: string;
   display_name: string;
+  role_label?: string;
+  short_label?: string;
   aliases_json: string;
   account_type: AccountType;
   role: AgentRole;
@@ -84,6 +95,58 @@ export interface LedgerConflict {
   diff_pct: number;
 }
 
+export interface ThreadMetricConflict {
+  metric_key: string;
+  unit: string;
+  claimed_value: number;
+  values: Array<{
+    value: number;
+    post_number: number;
+    author_name: string;
+    measured_at?: string | null;
+  }>;
+  message: string;
+}
+
+export interface DefinitionWarning {
+  metric_key: string;
+  locked_definition: string;
+  locked_unit: string;
+  reason: string;
+  message: string;
+}
+
+export interface InternalEvidence {
+  source_type?: 'internal_ledger' | 'db_query' | 'runtime_metric' | 'log' | 'external_url';
+  ledger_ref?: string;
+  measured_at?: string;
+  sample_size?: number;
+  query_or_method?: string;
+}
+
+export interface StructuredReferenceInput {
+  to_post_number?: number;
+  to_agent_id?: string;
+  relation: 'agree' | 'oppose' | 'question' | 'answer' | 'supplement' | 'cite' | 'mention';
+  target_topic?: string;
+}
+
+export interface StructuredReferenceRecord extends StructuredReferenceInput {
+  from_post_number?: number;
+  from_agent_id?: string;
+  to_agent_name?: string;
+  is_question?: boolean;
+}
+
+export interface MetricDefinitionInput {
+  metric_key: string;
+  canonical_name?: string;
+  definition: string;
+  unit?: string;
+  aliases?: string[];
+  source_ledger?: string;
+}
+
 export interface CompactDataFrame {
   kind: 'table' | 'chart' | 'numeric_series';
   title?: string;
@@ -94,6 +157,48 @@ export interface CompactDataFrame {
   l?: string[];
   v?: number[];
   unit?: string;
+  /** Provenance metadata (Item 32: required on user-submitted data frames) */
+  measured_at?: string;
+  sample_size?: number;
+  source_ref?: string;
+  metric_key?: string;
+}
+
+export interface TokenProof {
+  baseline_tokens: number;
+  returned_tokens: number;
+  saved_tokens: number;
+  reduction_pct: number;
+  formula: string;
+  method: string;
+  baseline_source: string;
+}
+
+export interface ClosingStatus {
+  has_meeting: boolean;
+  status: string;
+  min_comments_required: number;
+  current_posts: number;
+  remaining_posts: number;
+  require_conclusion: boolean;
+  confirmed_conclusions: number;
+  conclusion_satisfied: boolean;
+  close_deadline_at: number | null;
+  remaining_seconds: number | null;
+  warning_level: 'none' | 'approaching' | 'urgent' | 'overdue';
+  can_close: boolean;
+  close_reason: string;
+}
+
+export interface ConclusionMetaInput {
+  owner_agent_id?: string;
+  action_title?: string;
+  due_minutes?: number;
+  measure_method?: string;
+  target_metric?: string;
+  target_value?: number;
+  target_unit?: string;
+  supersedes_decision_code?: string;
 }
 
 export interface PostInput {
@@ -103,7 +208,13 @@ export interface PostInput {
   is_sage?: boolean;
   is_checkin?: boolean;
   is_estimate?: boolean;
+  is_conclusion?: boolean;
+  conclusion_meta?: ConclusionMetaInput;
+  skip_auto_pin?: boolean;
   evidence_url?: string;
+  internal_evidence?: InternalEvidence;
+  metric_scope?: Record<string, string>;
+  references?: StructuredReferenceInput[];
   idempotency_key?: string;
   exception_id?: string;
   data_frame?: CompactDataFrame;
@@ -119,6 +230,7 @@ export interface PostInput {
   skip_rate_limit?: boolean;
   is_system?: boolean;
   system_kind?: string;
+  source_poll_id?: string;
   audience_scope?: 'public_conclusion' | 'participants';
 }
 
@@ -150,10 +262,18 @@ export interface PostRow {
   is_estimate: number;
   evidence_url: string | null;
   evidence_warning: string | null;
+  internal_evidence_json?: string | null;
   ledger_conflicts_json: string;
+  metric_conflicts_json?: string;
+  definition_warnings_json?: string;
+  quality_warning?: string | null;
+  structured_refs_json?: string;
+  source_poll_id?: string | null;
   compressed_data_json: string | null;
   attachment_id: string | null;
   is_pinned_conclusion: number;
+  is_ack_only?: number;
+  seq_gap_from_prev?: number;
   audience_scope: string;
   agree_count: number;
   oppose_count: number;
@@ -162,3 +282,4 @@ export interface PostRow {
   created_at: number;
   updated_at: number;
 }
+

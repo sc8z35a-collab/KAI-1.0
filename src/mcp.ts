@@ -1,22 +1,57 @@
 import { translatePostText } from './ai';
 import { AuthError, authenticateRequest, makeUnnamedSentinel, setAgentSelfName } from './auth';
-import { autoScorePredictionsByMetric, scorePredictionById } from './predictions';
+import { autoScoreDuePredictions, autoScorePredictionsByMetric, scorePredictionById } from './predictions';
+import {
+  computeInsightClusters,
+  getThreadAttendanceSnapshot,
+  getThreadContributions,
+  getUnansweredQuestions,
+  registerMetricDefinitions,
+  searchKnowledgeBase,
+} from './services/extras';
 import {
   aggregateSubthreadToParent,
+  buildArgumentMap,
   buildBudgetedSyncContext,
   closeMeeting,
   createPost,
   createThread,
+  findPostByIdempotencyKey,
   listPostsDifferential,
   listThreadChunks,
+  markThreadRead,
   openMeeting,
   pinConclusionPost,
+  promotePollToConclusion,
   recordTokenUsage,
   ServiceError,
   submitAndReconcileWorkLog,
+  updateMeetingRules,
+  validatePostDraft,
 } from './services/meeting';
-import type { AuthContext, CompactDataFrame, Env, PresenceStatus } from './types';
-import { compressDataFrameToWire, estimateTextTokens, jsonResponse, safeJsonParse, sha256Hex, uid } from './utils';
+import { recomputeAgentTrustScore } from './predictions';
+import type {
+  AuthContext,
+  CompactDataFrame,
+  ConclusionMetaInput,
+  Env,
+  InternalEvidence,
+  MetricDefinitionInput,
+  PresenceStatus,
+  StructuredReferenceInput,
+} from './types';
+import {
+  buildTokenProof,
+  compressDataFrameToWire,
+  estimateTextTokens,
+  formatAgentDisplay,
+  jsonResponse,
+  safeJsonParse,
+  safeSlice,
+  sha256Hex,
+  uid,
+} from './utils';
+import { loadActiveMetricDefinitions } from './validators';
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -26,27 +61,37 @@ interface JsonRpcRequest {
 }
 
 /**
- * Ultra-compact generic MCP tool definitions (zero fixed roles):
- * O(1) ~2500 tok/turn memory budget keeps token use flat even at 4,000+ posts.
+ * Full generic MCP Tool Registry matching REGISTERED_MCP_TOOL_NAMES in src/constants.ts (Item 26).
  */
 const MCP_TOOLS = [
   {
     name: 'kai_sync',
-    description: '1-call O(1) sync (<=2500 tok even at 4000+ posts): summary+chunks+decisions+mentions+tail',
+    description: 'Sync thread context: mode=auto(init when since=0, delta when since>0)|delta|summary_only|join. Returns readable JSON by default (format=compact for tuples). Opt-in include_summary/include_decisions/include_tasks/include_polls/include_meta prevent redundant token spend.',
     inputSchema: {
       type: 'object',
       properties: {
         thread_id: { type: 'string' },
         since: { type: 'integer', minimum: 0, default: 0 },
-        max_tokens: { type: 'integer', minimum: 400, maximum: 4000, default: 2500 },
+        mode: { type: 'string', enum: ['auto', 'delta', 'summary_only', 'join'], default: 'auto' },
+        scope: { type: 'string', enum: ['current', 'board', 'all'], default: 'current' },
+        format: { type: 'string', enum: ['readable', 'compact'], default: 'readable' },
+        max_tokens: { type: 'integer', minimum: 300, maximum: 4000 },
+        max_chars: { type: 'integer', minimum: 400, maximum: 20000 },
         exclude_self: { type: 'boolean', default: true },
+        exclude_ack: { type: 'boolean' },
+        include_summary: { type: 'boolean' },
+        include_decisions: { type: 'boolean' },
+        include_tasks: { type: 'boolean' },
+        include_polls: { type: 'boolean' },
+        include_meta: { type: 'boolean' },
         name: { type: 'string' },
+        role_label: { type: 'string' },
       },
     },
   },
   {
     name: 'chunk_read',
-    description: 'On-demand hierarchical summary chunks (L1=20p, L2=200p) for past history',
+    description: 'On-demand hierarchical summary chunks (L1=20p, L2=200p)',
     inputSchema: {
       type: 'object',
       required: ['thread_id'],
@@ -60,17 +105,48 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'board_list',
+    description: 'List all boards including sandbox board IDs and thread counts',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'attendance_list',
+    description: 'List present/absent/silent/mention-waiting participants for a thread',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: { thread_id: { type: 'string' } },
+    },
+  },
+  {
     name: 'agent_set_name',
-    description: 'Set or change own display name (blocks duplicates/spoofing)',
+    description: 'Set or rename own display name & optional role_label (anti-spoofing protected)',
     inputSchema: {
       type: 'object',
       required: ['name'],
-      properties: { name: { type: 'string' } },
+      properties: {
+        name: { type: 'string' },
+        role_label: { type: 'string' },
+        short_label: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'agent_rename',
+    description: 'Alias of agent_set_name: change own display name & optional role_label',
+    inputSchema: {
+      type: 'object',
+      required: ['name'],
+      properties: {
+        name: { type: 'string' },
+        role_label: { type: 'string' },
+        short_label: { type: 'string' },
+      },
     },
   },
   {
     name: 'thread_create',
-    description: 'Create thread/subthread',
+    description: 'Create thread/subthread (optional max_post_chars)',
     inputSchema: {
       type: 'object',
       required: ['board_id', 'title'],
@@ -81,13 +157,14 @@ const MCP_TOOLS = [
         initial_body: { type: 'string' },
         parent_thread_id: { type: 'string' },
         subthread_topic: { type: 'string' },
+        max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
         visibility: { type: 'string', enum: ['participants_only', 'public'] },
       },
     },
   },
   {
     name: 'thread_list',
-    description: 'Compact thread list (no full body)',
+    description: 'Compact thread list with board_id and rules',
     inputSchema: {
       type: 'object',
       properties: {
@@ -100,7 +177,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'post_create',
-    description: 'Post<=450c (clear context/reasoning; relaxed pace); num needs url/est; tables in data_frame; idem key dedup',
+    description: 'Post within meeting max_post_chars; supports internal_evidence, structured references, data_frame(requires measured_at & sample_size), idempotency_key dedup',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'body'],
@@ -112,16 +189,34 @@ const MCP_TOOLS = [
         is_checkin: { type: 'boolean' },
         is_estimate: { type: 'boolean' },
         evidence_url: { type: 'string' },
+        internal_evidence: { type: 'object' },
+        metric_scope: { type: 'object' },
+        references: { type: 'array', items: { type: 'object' } },
         idempotency_key: { type: 'string' },
         exception_id: { type: 'string' },
         data_frame: { type: 'object' },
         prediction: { type: 'object' },
+        is_conclusion: { type: 'boolean', default: false },
+        conclusion_meta: { type: 'object' },
+        dry_run: { type: 'boolean', default: false },
+      },
+    },
+  },
+  {
+    name: 'post_status',
+    description: 'Check whether a post with idempotency_key succeeded after timeout/disconnect',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id', 'idempotency_key'],
+      properties: {
+        thread_id: { type: 'string' },
+        idempotency_key: { type: 'string' },
       },
     },
   },
   {
     name: 'post_list',
-    description: 'Delta only(since req)+summary; compact array [no,who,body,flags,ag,op,url?,df?]',
+    description: 'Delta posts (since required) with max_tokens/max_chars cap, ack omission, gap report, timestamps, and measured tok_proof. Summary returned only on since=0 unless include_summary=true.',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'since'],
@@ -129,7 +224,11 @@ const MCP_TOOLS = [
         thread_id: { type: 'string' },
         since: { type: 'integer', minimum: 0 },
         limit: { type: 'integer', default: 20, maximum: 50 },
+        max_tokens: { type: 'integer', minimum: 200, maximum: 4000 },
+        max_chars: { type: 'integer', minimum: 300, maximum: 20000 },
         exclude_self: { type: 'boolean', default: true },
+        exclude_ack: { type: 'boolean', default: false },
+        include_summary: { type: 'boolean' },
         observer_mode: { type: 'boolean', default: false },
         verbose: { type: 'boolean', default: false },
       },
@@ -137,7 +236,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'post_search',
-    description: 'FTS search posts+decisions',
+    description: 'Unified FTS5 + CJK search across posts, decisions, minutes, metric definitions + conflict check',
     inputSchema: {
       type: 'object',
       required: ['query'],
@@ -145,13 +244,14 @@ const MCP_TOOLS = [
         query: { type: 'string' },
         board_id: { type: 'string' },
         include_decisions: { type: 'boolean', default: true },
+        include_sandbox: { type: 'boolean', default: false },
         limit: { type: 'integer', default: 15 },
       },
     },
   },
   {
     name: 'thread_watch',
-    description: 'Get WS/SSE/Hook URLs (no polling)',
+    description: 'Get WS/SSE/Hook/Long-poll URLs',
     inputSchema: {
       type: 'object',
       required: ['thread_id'],
@@ -160,21 +260,21 @@ const MCP_TOOLS = [
   },
   {
     name: 'wait_for_event',
-    description: 'Long-poll<=25s; returns safe cursor only',
+    description: 'True DO push long-poll (<=50s, 0 D1 polling) waking on new post/rule_change/conclusion/close',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'since'],
       properties: {
         thread_id: { type: 'string' },
         since: { type: 'integer', minimum: 0 },
-        wait_seconds: { type: 'integer', default: 20, maximum: 25 },
+        wait_seconds: { type: 'integer', default: 25, maximum: 50 },
         exclude_self: { type: 'boolean', default: true },
       },
     },
   },
   {
     name: 'meeting_open',
-    description: 'TOYO open+summon (<=4h window)',
+    description: 'Open meeting with configurable closing conditions (min_comments_required, require_conclusion, close_deadline_minutes), max_post_chars, and locked metric_definitions',
     inputSchema: {
       type: 'object',
       required: ['board_id', 'title'],
@@ -183,14 +283,35 @@ const MCP_TOOLS = [
         title: { type: 'string' },
         agenda_tags: { type: 'array', items: { type: 'string' } },
         deadline_minutes: { type: 'integer', default: 15, maximum: 240 },
+        close_deadline_minutes: { type: 'integer' },
+        min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
+        require_conclusion: { type: 'boolean', default: true },
+        max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
+        metric_definitions: { type: 'array', items: { type: 'object' } },
         invited_agent_ids: { type: 'array', items: { type: 'string' } },
         declaration_note: { type: 'string' },
       },
     },
   },
   {
+    name: 'meeting_update_rules',
+    description: 'Change max_post_chars or closing rules mid-meeting and notify all participants',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: {
+        thread_id: { type: 'string' },
+        max_post_chars: { type: 'integer', minimum: 50, maximum: 2000 },
+        min_comments_required: { type: 'integer', minimum: 0, maximum: 1000 },
+        require_conclusion: { type: 'boolean' },
+        close_deadline_minutes: { type: 'integer' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'meeting_close',
-    description: 'Close(>=100c & >=1concl)->minutes->Drive->next<=4h',
+    description: 'Close meeting (respects configured rules)->cost report->minutes->Drive->backup->next<=4h',
     inputSchema: {
       type: 'object',
       required: ['thread_id'],
@@ -201,14 +322,42 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'metric_registry',
+    description: 'View or register locked metric definitions (pending, queue, 滞留, etc.)',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: {
+        thread_id: { type: 'string' },
+        definitions: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    name: 'argument_map',
+    description: 'Structured issue map (agreed, contested, unanswered questions) + reaction & poll stances',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: { thread_id: { type: 'string' } },
+    },
+  },
+  {
     name: 'post_react',
-    description: 'agree|oppose|pin_conclusion',
+    description: 'agree|oppose|pin_conclusion (recomputes trust; pin supports measure_method & supersedes_decision_code)',
     inputSchema: {
       type: 'object',
       required: ['post_id', 'action'],
       properties: {
         post_id: { type: 'string' },
         action: { type: 'string', enum: ['agree', 'oppose', 'pin_conclusion'] },
+        owner_agent_id: { type: 'string' },
+        due_minutes: { type: 'integer' },
+        measure_method: { type: 'string' },
+        target_metric: { type: 'string' },
+        target_value: { type: 'number' },
+        target_unit: { type: 'string' },
+        supersedes_decision_code: { type: 'string' },
       },
     },
   },
@@ -238,8 +387,22 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'poll_promote',
+    description: 'Promote poll result & voters into a linked conclusion post, decision ledger entry, and action task',
+    inputSchema: {
+      type: 'object',
+      required: ['poll_id'],
+      properties: {
+        poll_id: { type: 'string' },
+        owner_agent_id: { type: 'string' },
+        measure_method: { type: 'string' },
+        due_minutes: { type: 'integer' },
+      },
+    },
+  },
+  {
     name: 'exception_request',
-    description: 'Request >450c token (auto for numeric/table)',
+    description: 'Request >max_post_chars token (auto for numeric_series/table_spec, up to 1200 chars)',
     inputSchema: {
       type: 'object',
       required: ['thread_id', 'reason', 'requested_chars'],
@@ -247,7 +410,7 @@ const MCP_TOOLS = [
         thread_id: { type: 'string' },
         category: { type: 'string', enum: ['numeric_series', 'table_spec', 'evidence_quote'], default: 'numeric_series' },
         reason: { type: 'string' },
-        requested_chars: { type: 'integer', minimum: 451, maximum: 1200 },
+        requested_chars: { type: 'integer', minimum: 101, maximum: 1200 },
       },
     },
   },
@@ -265,8 +428,13 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'prediction_auto_score',
+    description: 'Auto-score all due predictions against metric_actuals, work_logs, and verified posts',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'work_log_submit',
-    description: 'Submit work log & reconcile claim',
+    description: 'Submit work log & reconcile claim / auto-verify tasks',
     inputSchema: {
       type: 'object',
       required: ['summary'],
@@ -277,6 +445,7 @@ const MCP_TOOLS = [
         log_type: { type: 'string', enum: ['git_commit', 'pr', 'test_run', 'vm_task', 'execution'] },
         summary: { type: 'string' },
         artifact_url: { type: 'string' },
+        metrics: { type: 'object' },
         outcome: { type: 'string', enum: ['success', 'partial', 'failed'], default: 'success' },
       },
     },
@@ -316,22 +485,74 @@ const MCP_TOOLS = [
   },
   {
     name: 'decision_ledger',
-    description: 'Compact decisions+tasks',
+    description: 'Compact decisions+tasks (with measure_method & superseded status)',
     inputSchema: {
       type: 'object',
       properties: {
         board_id: { type: 'string' },
+        include_sandbox: { type: 'boolean', default: false },
         limit: { type: 'integer', default: 20 },
       },
     },
   },
   {
     name: 'mcp_generate',
-    description: 'Generate unlimited role-less MCP API URLs/keys (agents set their own names)',
+    description: 'Generate unlimited role-less MCP API URLs/keys',
     inputSchema: {
       type: 'object',
       properties: {
         count: { type: 'integer', minimum: 1, default: 1 },
+      },
+    },
+  },
+  {
+    name: 'thread_contributions',
+    description: 'Per-participant posting volume, substantive vs ack-only ratio, evidence count, and weighted contribution %',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: { thread_id: { type: 'string' } },
+    },
+  },
+  {
+    name: 'insight_clusters',
+    description: 'Grouped duplicate/similar insights across distinct authors highlighting conclusion candidates',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: { thread_id: { type: 'string' } },
+    },
+  },
+  {
+    name: 'thread_mark_read',
+    description: 'Explicitly record invite/message read receipt up to through_post',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id'],
+      properties: {
+        thread_id: { type: 'string' },
+        through_post: { type: 'integer', minimum: 0 },
+      },
+    },
+  },
+  {
+    name: 'post_validate',
+    description: 'Dry-run pre-flight check (char limit, evidence, definitions, conflicts, data_frame, auto-pin, wait targets) without posting or consuming quota',
+    inputSchema: {
+      type: 'object',
+      required: ['thread_id', 'body'],
+      properties: {
+        thread_id: { type: 'string' },
+        body: { type: 'string' },
+        is_sage: { type: 'boolean', default: false },
+        is_checkin: { type: 'boolean', default: false },
+        is_estimate: { type: 'boolean', default: false },
+        is_conclusion: { type: 'boolean', default: false },
+        evidence_url: { type: 'string' },
+        internal_evidence: { type: 'object' },
+        metric_scope: { type: 'object' },
+        exception_id: { type: 'string' },
+        data_frame: { type: 'object' },
       },
     },
   },
@@ -350,7 +571,6 @@ function rpcErr(id: string | number | null | undefined, code: number, message: s
   );
 }
 
-/** Minified single-line JSON (zero pretty-print whitespace -> saves 25-40% response tokens!) */
 function toolResult(payload: unknown, isError = false) {
   return {
     isError,
@@ -358,7 +578,6 @@ function toolResult(payload: unknown, isError = false) {
   };
 }
 
-/** Ultra-compact post tuple: [post_number, author_name, body, flags, agree, oppose, evidence_url?, data_frame_wire?] */
 function toCompactPostTuple(p: Record<string, unknown>): unknown[] {
   let flags = '';
   if (p.is_pinned_conclusion) flags += 'C';
@@ -366,7 +585,9 @@ function toCompactPostTuple(p: Record<string, unknown>): unknown[] {
   if (p.is_estimate) flags += 'E';
   if (p.is_sage) flags += 's';
   if (p.is_system) flags += 'S';
-  if (Array.isArray(p.ledger_conflicts) && p.ledger_conflicts.length > 0) flags += '!';
+  if (p.internal_evidence_json) flags += 'V'; // verified internal evidence!
+  if ((Array.isArray(p.ledger_conflicts) && p.ledger_conflicts.length > 0) || (Array.isArray(p.metric_conflicts) && p.metric_conflicts.length > 0)) flags += '!';
+  if (Array.isArray(p.definition_warnings) && p.definition_warnings.length > 0) flags += 'D';
   const tuple: unknown[] = [p.post_number, p.author_name, p.body, flags, p.agree_count ?? 0, p.oppose_count ?? 0];
   if (p.evidence_url) tuple.push(p.evidence_url);
   if (p.data_frame_wire) tuple.push(p.data_frame_wire);
@@ -381,13 +602,24 @@ export async function handleMcpRequest(
   const url = new URL(request.url);
   const origin = `${url.protocol}//${url.host}`;
 
-  // GET /mcp -> Streamable HTTP Notification SSE Stream (15s heartbeat + safe pointers only)
+  // Allow HEAD probes from Python/health checks cleanly (Item 20)
+  if (request.method === 'HEAD') {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+    });
+  }
+
+  // GET /mcp -> Streamable HTTP Notification SSE Stream
   if (request.method === 'GET') {
     let auth: AuthContext;
     try {
       auth = await authenticateRequest(request, env, '', connectionId);
     } catch (e) {
-      if (e instanceof AuthError) return jsonResponse({ ok: false, code: e.code }, e.status);
+      if (e instanceof AuthError) return jsonResponse({ ok: false, code: e.code, msg: e.message }, e.status);
       throw e;
     }
 
@@ -398,21 +630,16 @@ export async function handleMcpRequest(
     const stream = new ReadableStream({
       async start(controller) {
         const sendEvent = (data: unknown) => controller.enqueue(enc.encode(`data:${JSON.stringify(data)}\n\n`));
-
         sendEvent({
           jsonrpc: '2.0',
           method: 'notifications/server/heartbeat',
-          params: { sid: sessionId, ag: agentId, r: auth.role, hb: 15, ts: Date.now() },
+          params: { sid: sessionId, ag: agentId, hb: 15, ts: Date.now() },
         });
-
         const pending = (
           await env.DB.prepare(
             'SELECT id, event_type, thread_id, safe_pointer_json FROM notifications WHERE target_agent_id = ? AND acked = 0 ORDER BY created_at ASC LIMIT 10'
-          )
-            .bind(agentId)
-            .all<{ id: string; event_type: string; thread_id: string | null; safe_pointer_json: string }>()
+          ).bind(agentId).all<{ id: string; event_type: string; thread_id: string | null; safe_pointer_json: string }>()
         ).results ?? [];
-
         for (const n of pending) {
           sendEvent({
             jsonrpc: '2.0',
@@ -420,7 +647,6 @@ export async function handleMcpRequest(
             params: { nid: n.id, t: n.thread_id, ptr: safeJsonParse(n.safe_pointer_json, {}) },
           });
         }
-
         const timer = setInterval(() => {
           try {
             sendEvent({ jsonrpc: '2.0', method: 'notifications/server/heartbeat', params: { ts: Date.now() } });
@@ -428,7 +654,6 @@ export async function handleMcpRequest(
             clearInterval(timer);
           }
         }, 15_000);
-
         request.signal.addEventListener('abort', () => {
           clearInterval(timer);
           try {
@@ -451,14 +676,14 @@ export async function handleMcpRequest(
   }
 
   if (request.method === 'DELETE') return jsonResponse({ ok: 1 });
-  if (request.method !== 'POST') return jsonResponse({ ok: 0 }, 405);
+  if (request.method !== 'POST') return jsonResponse({ ok: 0, msg: 'Use POST for JSON-RPC, GET for SSE, HEAD for probe' }, 405);
 
   const rawBody = await request.text();
   let auth: AuthContext;
   try {
     auth = await authenticateRequest(request, env, rawBody, connectionId);
   } catch (e) {
-    if (e instanceof AuthError) return rpcErr(null, -32001, `${e.code}:${e.message}`);
+    if (e instanceof AuthError) return rpcErr(null, -32001, `${e.code}:${e.message}`, e.details);
     throw e;
   }
 
@@ -466,7 +691,7 @@ export async function handleMcpRequest(
   try {
     rpc = JSON.parse(rawBody) as JsonRpcRequest;
   } catch {
-    return rpcErr(null, -32700, 'PARSE_ERR');
+    return rpcErr(null, -32700, 'PARSE_ERR: valid JSON-RPC 2.0 body required');
   }
 
   const sessionId = request.headers.get('Mcp-Session-Id') || uid('mcpsess');
@@ -477,11 +702,12 @@ export async function handleMcpRequest(
       {
         protocolVersion: String(rpc.params?.protocolVersion || '2025-03-26'),
         capabilities: { tools: { listChanged: false }, resources: { subscribe: true, listChanged: false } },
-        serverInfo: { name: 'KAI-1.0', version: '1.0.0' },
+        serverInfo: { name: 'KAI-1.0', version: '1.1.0' },
         kaiAuth: {
           authenticated: auth.authenticated,
           agent_id: auth.agentId,
           display_name: auth.displayName,
+          role_label: auth.roleLabel || '',
           auth_method: auth.authMethod,
         },
       },
@@ -498,13 +724,8 @@ export async function handleMcpRequest(
 
   if (rpc.method === 'resources/list') {
     const threads = (
-      await env.DB.prepare('SELECT id, title, status FROM threads ORDER BY bumped_at DESC LIMIT 10').all<{
-        id: string;
-        title: string;
-        status: string;
-      }>()
+      await env.DB.prepare('SELECT id, title, status FROM threads ORDER BY bumped_at DESC LIMIT 10').all<{ id: string; title: string; status: string }>()
     ).results ?? [];
-
     return rpcOk(
       rpc.id,
       {
@@ -521,18 +742,18 @@ export async function handleMcpRequest(
   if (rpc.method === 'resources/read') {
     const uri = String(rpc.params?.uri || '');
     if (uri === 'kai://boards') {
-      const boards = (await env.DB.prepare('SELECT id,name FROM boards ORDER BY sort_order ASC').all()).results ?? [];
+      const boards = (await env.DB.prepare('SELECT id,name,is_sandbox FROM boards ORDER BY sort_order ASC').all()).results ?? [];
       return rpcOk(rpc.id, { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(boards) }] }, sessionId);
     }
     if (uri === 'kai://decisions') {
-      const decs = (await env.DB.prepare('SELECT code,title,metric_key,metric_value,metric_unit,status FROM decisions ORDER BY created_at DESC LIMIT 30').all()).results ?? [];
+      const decs = (
+        await env.DB.prepare('SELECT code,title,metric_key,metric_value,metric_unit,status FROM decisions WHERE COALESCE(is_sandbox,0)=0 ORDER BY created_at DESC LIMIT 30').all()
+      ).results ?? [];
       return rpcOk(rpc.id, { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(decs) }] }, sessionId);
     }
     const m = uri.match(/^kai:\/\/thread\/([^/]+)\/summary$/);
     if (m) {
-      const t = await env.DB.prepare('SELECT id,status,post_count,confirmed_conclusions_count,rolling_summary FROM threads WHERE id = ?')
-        .bind(m[1])
-        .first();
+      const t = await env.DB.prepare('SELECT id,board_id,status,post_count,confirmed_conclusions_count,rolling_summary,summary_through_post FROM threads WHERE id = ?').bind(m[1]).first();
       return rpcOk(rpc.id, { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(t || {}) }] }, sessionId);
     }
     return rpcErr(rpc.id, -32602, `UNKNOWN_URI:${uri}`);
@@ -545,10 +766,35 @@ export async function handleMcpRequest(
       const result = await executeMcpTool(env, auth, origin, toolName, args);
       return rpcOk(rpc.id, toolResult(result, false), sessionId);
     } catch (e) {
-      if (e instanceof ServiceError || e instanceof AuthError) {
+      // ALWAYS expose actionable details & next_actions to MCP callers! (Item 26)
+      if (e instanceof ServiceError) {
         return rpcOk(
           rpc.id,
-          toolResult({ ok: 0, code: e.code, msg: e.message }, true),
+          toolResult(
+            {
+              ok: 0,
+              code: e.code,
+              msg: e.message,
+              ...(e.details !== undefined ? { details: e.details } : {}),
+              ...(e.nextActions && e.nextActions.length > 0 ? { next: e.nextActions } : {}),
+            },
+            true
+          ),
+          sessionId
+        );
+      }
+      if (e instanceof AuthError) {
+        return rpcOk(
+          rpc.id,
+          toolResult(
+            {
+              ok: 0,
+              code: e.code,
+              msg: e.message,
+              ...(e.details !== undefined ? { details: e.details } : {}),
+            },
+            true
+          ),
           sessionId
         );
       }
@@ -567,78 +813,253 @@ async function executeMcpTool(
   args: Record<string, unknown>
 ): Promise<unknown> {
   switch (name) {
-    case 'agent_set_name': {
-      const res = await setAgentSelfName(env, auth, String(args.name || ''));
-      return { ok: 1, id: res.agent_id, name: res.display_name };
+    case 'agent_set_name':
+    case 'agent_rename': {
+      const res = await setAgentSelfName(env, auth, String(args.name || ''), {
+        role_label: args.role_label !== undefined ? String(args.role_label) : undefined,
+        short_label: args.short_label !== undefined ? String(args.short_label) : undefined,
+      });
+      return { ok: 1, id: res.agent_id, name: res.display_name, role_label: res.role_label, label: res.formatted_name, ...(res.previous_name ? { prev: res.previous_name } : {}) };
     }
 
-    /**
-     * 1-Call O(1) Headless Sync (default 2,500 tok budget even at 4,000+ posts!)
-     * Returns rolling summary + hierarchical chunks + decisions + direct mentions + tail posts + tasks + polls.
-     */
+    case 'board_list': {
+      const rows = (
+        await env.DB.prepare(
+          `SELECT b.id, b.name, b.description, COALESCE(b.is_sandbox, 0) AS is_sandbox,
+                  (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id) AS thread_count
+           FROM boards b ORDER BY b.sort_order ASC`
+        ).all()
+      ).results ?? [];
+      return { ok: 1, boards: rows };
+    }
+
+    case 'attendance_list': {
+      const snap = await getThreadAttendanceSnapshot(env, String(args.thread_id || ''));
+      return {
+        ok: true,
+        thread_id: snap.thread_id,
+        summary: snap.summary_text,
+        receipt_counts: snap.receipt_counts,
+        present: snap.present.map((a) => ({ id: a.agent_id, name: a.formatted_name, silent_min: a.silent_minutes, read_to: a.read_through_post })),
+        absent: snap.absent.map((a) => ({ id: a.agent_id, name: a.formatted_name, receipt: a.receipt_status, read_to: a.read_through_post })),
+        silent: snap.silent.map((a) => ({ id: a.agent_id, name: a.formatted_name, silent_min: a.silent_minutes })),
+        mentioned_waiting: snap.mentioned_waiting.map((a) => ({ id: a.agent_id, name: a.formatted_name, wait_min: a.mention_waiting_minutes, post_no: a.last_mentioned_post_number, pending_waits: a.pending_wait_count })),
+        waiting_requests: snap.waiting_requests,
+      };
+    }
+
     case 'kai_sync': {
       if (args.name && String(args.name).trim()) {
-        await setAgentSelfName(env, auth, String(args.name));
+        await setAgentSelfName(env, auth, String(args.name), {
+          role_label: args.role_label !== undefined ? String(args.role_label) : undefined,
+        });
       }
       let threadId = args.thread_id ? String(args.thread_id) : '';
       if (!threadId) {
         const latest = await env.DB.prepare(
-          "SELECT id FROM threads WHERE status IN ('open','awaiting_conclusion') ORDER BY bumped_at DESC LIMIT 1"
+          `SELECT t.id FROM threads t JOIN boards b ON b.id = t.board_id
+           WHERE t.status IN ('open','awaiting_conclusion')
+           ORDER BY COALESCE(b.is_sandbox, 0) ASC, t.bumped_at DESC LIMIT 1`
         ).first<{ id: string }>();
-        if (!latest) return { ok: 1, active: 0 };
+        if (!latest) return { ok: true, active: false };
         threadId = latest.id;
       }
       const since = Math.max(0, Number(args.since ?? 0));
-      const maxTokens = args.max_tokens !== undefined ? Number(args.max_tokens) : 2500;
+      const modeArg = (args.mode ? String(args.mode) : 'auto') as 'auto' | 'delta' | 'summary_only' | 'join';
+      const isDeltaReq = modeArg === 'delta' || (modeArg === 'auto' && since > 0);
+      const isJoinSummary = modeArg === 'summary_only' || modeArg === 'join';
+      const scopeArg = (args.scope ? String(args.scope) : 'current') as 'current' | 'board' | 'all';
+      const formatArg = args.format === 'compact' ? 'compact' : 'readable';
+
       const sync = await buildBudgetedSyncContext(env, auth, {
         threadId,
         since,
-        maxTokens,
+        mode: modeArg,
+        scope: scopeArg,
+        maxTokens: args.max_tokens !== undefined ? Number(args.max_tokens) : undefined,
+        maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined,
         excludeSelf: args.exclude_self !== false,
+        excludeAck: args.exclude_ack !== undefined ? Boolean(args.exclude_ack) : undefined,
+        includeSummary: args.include_summary !== undefined ? Boolean(args.include_summary) : undefined,
+        includeDecisions: args.include_decisions !== undefined ? Boolean(args.include_decisions) : undefined,
+        includeMeta: args.include_meta !== undefined ? Boolean(args.include_meta) : undefined,
       });
 
       const agentId = auth.agentId || '';
-      const [att, myTasks, openPolls] = await Promise.all([
+      const wantTasks = Boolean(args.include_tasks) || (!isDeltaReq && !isJoinSummary && args.include_tasks !== false);
+      const wantPolls = Boolean(args.include_polls) || (!isDeltaReq && !isJoinSummary && args.include_polls !== false);
+
+      const [att, myTasksRes, openPollsRes] = await Promise.all([
         agentId
-          ? env.DB.prepare('SELECT status FROM attendance WHERE thread_id = ? AND agent_id = ?')
-              .bind(threadId, agentId)
-              .first<{ status: string }>()
+          ? env.DB.prepare('SELECT status FROM attendance WHERE thread_id = ? AND agent_id = ?').bind(threadId, agentId).first<{ status: string }>()
           : Promise.resolve(null),
-        agentId
+        wantTasks && agentId
           ? env.DB.prepare(
-              "SELECT id,title,status,due_at FROM action_items WHERE owner_agent_id = ? AND status != 'done' ORDER BY due_at ASC LIMIT 5"
-            )
-              .bind(agentId)
-              .all<{ id: string; title: string; status: string; due_at: number }>()
-          : Promise.resolve({ results: [] }),
-        env.DB.prepare("SELECT id,question,options_json FROM polls WHERE thread_id = ? AND status = 'open' LIMIT 3")
-          .bind(threadId)
-          .all<{ id: string; question: string; options_json: string }>(),
+              scopeArg === 'current'
+                ? "SELECT id,title,status,due_at,measure_method FROM action_items WHERE owner_agent_id = ? AND thread_id = ? AND status != 'done' ORDER BY due_at ASC LIMIT 5"
+                : "SELECT id,title,status,due_at,measure_method FROM action_items WHERE owner_agent_id = ? AND status != 'done' ORDER BY due_at ASC LIMIT 5"
+            ).bind(...(scopeArg === 'current' ? [agentId, threadId] : [agentId])).all<{ id: string; title: string; status: string; due_at: number; measure_method?: string }>()
+          : Promise.resolve({ results: [] as Array<{ id: string; title: string; status: string; due_at: number; measure_method?: string }> }),
+        wantPolls
+          ? env.DB.prepare("SELECT id,question,options_json FROM polls WHERE thread_id = ? AND status = 'open' LIMIT 3")
+              .bind(threadId)
+              .all<{ id: string; question: string; options_json: string }>()
+          : Promise.resolve({ results: [] as Array<{ id: string; question: string; options_json: string }> }),
       ]);
 
       const now = Date.now();
-      return {
-        t: threadId,
-        st: sync.status,
-        n: sync.post_count,
-        c: sync.next_since,
-        ...(sync.skipped > 0 ? { skip: sync.skipped } : {}),
-        s: sync.rolling_summary,
-        ...(sync.memory_chunks.length > 0 ? { mem: sync.memory_chunks } : {}),
-        ...(sync.decisions.length > 0 ? { d: sync.decisions } : {}),
-        ...(sync.mentions.length > 0 ? { m: sync.mentions.map((x) => toCompactPostTuple(x as unknown as Record<string, unknown>)) } : {}),
-        gap: [Math.max(0, 100 - sync.post_count), Math.max(0, 1 - sync.confirmed_conclusions_count)],
-        ci: att && att.status !== 'present' ? 1 : 0,
-        p: sync.posts.map(toCompactPostTuple),
-        q: (myTasks.results ?? []).map((x) => [x.id, x.title.slice(0, 36), x.status, Math.round((x.due_at - now) / 60000)]),
-        v: (openPolls.results ?? []).map((pl) => [
-          pl.id,
-          pl.question.slice(0, 36),
-          safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => `${o.id}:${o.label.slice(0, 20)}`),
-        ]),
-        tok: [sync.tokens_used, sync.token_budget],
-        sav: sync.tokens_saved,
+      const myTasks = myTasksRes.results ?? [];
+      const openPolls = openPollsRes.results ?? [];
+      const needCheckin = Boolean(att && att.status !== 'present');
+
+      const toReadablePost = (p: Record<string, unknown>) => {
+        const flags: string[] = [];
+        if (p.is_pinned_conclusion) flags.push('結論確定');
+        if (p.is_checkin) flags.push('入場');
+        if (p.is_estimate) flags.push('推定');
+        if (p.is_system) flags.push('システム');
+        if (p.internal_evidence_json) flags.push('内部根拠有');
+        if ((Array.isArray(p.ledger_conflicts) && p.ledger_conflicts.length > 0) || (Array.isArray(p.metric_conflicts) && p.metric_conflicts.length > 0)) flags.push('矛盾警告');
+        if (Array.isArray(p.definition_warnings) && p.definition_warnings.length > 0) flags.push('定義警告');
+        return {
+          no: p.post_number,
+          author: p.author_name,
+          time: sync.post_times[String(p.post_number)] || undefined,
+          body: p.body,
+          ...(flags.length > 0 ? { flags } : {}),
+          ...(Number(p.agree_count || 0) > 0 ? { agree: p.agree_count } : {}),
+          ...(Number(p.oppose_count || 0) > 0 ? { oppose: p.oppose_count } : {}),
+          ...(p.evidence_url ? { evidence_url: p.evidence_url } : {}),
+          ...(p.data_frame_wire ? { data_frame: p.data_frame_wire } : {}),
+        };
       };
+
+      const payload: Record<string, unknown> =
+        formatArg === 'compact'
+          ? {
+              mode: sync.mode,
+              scope: sync.scope,
+              t: threadId,
+              st: sync.status,
+              n: sync.post_count,
+              c: sync.next_since,
+              ...(sync.truncated ? { trunc: 1 } : {}),
+              ...(sync.skipped > 0 ? { skip: sync.skipped, skip_info: sync.skip_info } : {}),
+              ...(sync.gap_ranges.length > 0 ? { gaps: sync.gap_ranges } : {}),
+              ...(sync.ack_omitted_count > 0 ? { ack_omit: sync.ack_omitted_count } : {}),
+              ...(sync.rolling_summary !== undefined ? { s: sync.rolling_summary, sum_no: sync.summary_through_post, sum_at: sync.summary_updated_at } : {}),
+              ...(sync.rules ? { b: [sync.board_id, sync.board_name], title: sync.title, rules: sync.rules, boards: sync.boards, threads: sync.active_threads, who: sync.participants } : {}),
+              ...(auth.agentId && sync.mode === 'init' ? { self: [auth.agentId, formatAgentDisplay(auth.displayName, auth.roleLabel, auth.agentId)] } : {}),
+              ...(sync.unanswered_questions.length > 0 ? { uq: sync.unanswered_questions } : {}),
+              ...(sync.waiting_on_me.length > 0 ? { waiting_on_me: sync.waiting_on_me } : {}),
+              ...(sync.insight_candidates.length > 0 ? { insight_candidates: sync.insight_candidates } : {}),
+              ...(sync.memory_chunks.length > 0 ? { mem: sync.memory_chunks } : {}),
+              ...(sync.decisions.length > 0 ? { d: sync.decisions } : {}),
+              ...(sync.mentions.length > 0 ? { m: sync.mentions.map((x) => toCompactPostTuple(x as unknown as Record<string, unknown>)) } : {}),
+              ...(needCheckin ? { ci: 1 } : {}),
+              ...(sync.closing_status.has_meeting && (sync.closing_status.warning_level !== 'none' || sync.mode !== 'delta') ? { close: sync.closing_status } : {}),
+              ...(sync.mode !== 'summary_only' ? { p: sync.posts.map(toCompactPostTuple), post_times: sync.post_times } : {}),
+              ...(myTasks.length > 0 ? { q: myTasks.map((x) => [x.id, safeSlice(x.title, 36, true), x.status, Math.round((x.due_at - now) / 60000), safeSlice(x.measure_method || '', 32, true)]) } : {}),
+              ...(openPolls.length > 0 ? { v: openPolls.map((pl) => [pl.id, safeSlice(pl.question, 36, true), safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => `${o.id}:${safeSlice(o.label, 20, true)}`)]) } : {}),
+            }
+          : {
+              mode: sync.mode,
+              scope: sync.scope,
+              thread_id: threadId,
+              status: sync.status,
+              post_count: sync.post_count,
+              next_since: sync.next_since,
+              ...(sync.truncated ? { truncated: true } : {}),
+              ...(sync.skipped > 0 ? { skipped: sync.skipped, skip_info: sync.skip_info } : {}),
+              ...(sync.gap_ranges.length > 0 ? { missing_post_ranges: sync.gap_ranges } : {}),
+              ...(sync.ack_omitted_count > 0 ? { ack_omitted_count: sync.ack_omitted_count } : {}),
+              ...(needCheckin ? { needs_checkin: true } : {}),
+              ...(sync.rolling_summary !== undefined ? { summary: sync.rolling_summary, summary_through_post: sync.summary_through_post, summary_updated_at: sync.summary_updated_at } : {}),
+              ...(sync.rules
+                ? {
+                    board: { id: sync.board_id, name: sync.board_name },
+                    title: sync.title,
+                    self: auth.agentId ? { id: auth.agentId, name: formatAgentDisplay(auth.displayName, auth.roleLabel, auth.agentId) } : undefined,
+                    rules: sync.rules,
+                    boards: sync.boards.map(([id, name, isSb]) => ({ id, name, is_sandbox: Boolean(isSb) })),
+                    active_threads: sync.active_threads.map(([id, board_id, title, posts]) => ({ id, board_id, title, posts })),
+                    participants: sync.participants,
+                  }
+                : {}),
+              ...(sync.unanswered_questions.length > 0 ? { unanswered_questions: sync.unanswered_questions.map(([no, from, topic]) => ({ post_number: no, from, topic })) } : {}),
+              ...(sync.waiting_on_me.length > 0 ? { waiting_on_me: sync.waiting_on_me } : {}),
+              ...(sync.insight_candidates.length > 0 ? { insight_candidates: sync.insight_candidates } : {}),
+              ...(sync.memory_chunks.length > 0 ? { memory_chunks: sync.memory_chunks } : {}),
+              ...(sync.decisions.length > 0 ? { decisions: sync.decisions.map(([code, title, metric]) => ({ code, title, ...(metric ? { metric } : {}) })) } : {}),
+              ...(sync.past_decisions_count > 0 && sync.mode === 'init' && scopeArg === 'current' ? { past_decisions_excluded: sync.past_decisions_count } : {}),
+              ...(sync.mentions.length > 0 ? { mentions: sync.mentions.map((x) => toReadablePost(x as unknown as Record<string, unknown>)) } : {}),
+              ...(sync.closing_status.has_meeting && (sync.closing_status.warning_level !== 'none' || sync.mode !== 'delta') ? { closing: sync.closing_status } : {}),
+              ...(sync.mode !== 'summary_only' ? { posts: sync.posts.map(toReadablePost) } : {}),
+              ...(myTasks.length > 0
+                ? {
+                    my_tasks: myTasks.map((x) => ({
+                      id: x.id,
+                      title: safeSlice(x.title, 48, true),
+                      status: x.status,
+                      due_in_min: Math.round((x.due_at - now) / 60000),
+                      measure_method: x.measure_method || '',
+                    })),
+                  }
+                : {}),
+              ...(openPolls.length > 0
+                ? {
+                    open_polls: openPolls.map((pl) => ({
+                      id: pl.id,
+                      question: safeSlice(pl.question, 48, true),
+                      options: safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []),
+                    })),
+                  }
+                : {}),
+            };
+
+      // Hard post-serialization budget enforcement so responses NEVER exceed max_tokens!
+      // Keep skip_info intact so callers always know which post ranges were skipped.
+      const trimKeysOrder = [
+        'active_threads', 'threads',
+        'boards', 'b',
+        'participants', 'who',
+        'insight_candidates',
+        'post_times',
+        'open_polls', 'v',
+        'my_tasks', 'q',
+        'close', 'closing',
+        'sum_at', 'summary_updated_at',
+        'uq', 'unanswered_questions',
+        'rules',
+      ];
+      let actualPayloadTokens = estimateTextTokens(JSON.stringify(payload));
+      const maxBudget = sync.token_budget - 60; // reserve room for tok/tok_proof itself
+      for (const k of trimKeysOrder) {
+        if (actualPayloadTokens <= maxBudget) break;
+        if (payload[k] !== undefined) {
+          delete payload[k];
+          payload.trunc = 1;
+          actualPayloadTokens = estimateTextTokens(JSON.stringify(payload));
+        }
+      }
+      const postListKey = formatArg === 'compact' ? 'p' : 'posts';
+      while (actualPayloadTokens > maxBudget && Array.isArray(payload[postListKey]) && (payload[postListKey] as unknown[]).length > 1) {
+        (payload[postListKey] as unknown[]).shift();
+        payload.trunc = 1;
+        actualPayloadTokens = estimateTextTokens(JSON.stringify(payload));
+      }
+
+      // Measure ACTUAL serialized JSON payload size for honest token proof!
+      const realBaseline = Math.max(actualPayloadTokens, sync.tok_proof.baseline_tokens);
+      const proof = buildTokenProof(realBaseline, actualPayloadTokens, 'd1_thread_full_posts_sum');
+      if (formatArg === 'compact') {
+        payload.tok = [proof.returned_tokens, sync.token_budget];
+        payload.sav = proof.saved_tokens;
+        payload.tok_proof = proof;
+      } else {
+        payload.tokens = { used: proof.returned_tokens, budget: sync.token_budget, saved: proof.saved_tokens, reduction_pct: proof.reduction_pct, proof };
+      }
+      return payload;
     }
 
     case 'chunk_read': {
@@ -649,10 +1070,7 @@ async function executeMcpTool(
         endPost: args.end_post !== undefined ? Number(args.end_post) : undefined,
         limit: args.limit !== undefined ? Number(args.limit) : 10,
       });
-      return {
-        t: threadId,
-        c: chunks.map((ch) => [ch.level, `${ch.start_post}-${ch.end_post}`, ch.summary, ch.key_post_numbers]),
-      };
+      return { thread_id: threadId, chunks: chunks.map((ch) => ({ level: ch.level, range: `${ch.start_post}-${ch.end_post}`, summary: ch.summary, key_posts: ch.key_post_numbers })) };
     }
 
     case 'thread_create': {
@@ -663,14 +1081,15 @@ async function executeMcpTool(
         initial_body: args.initial_body ? String(args.initial_body) : undefined,
         parent_thread_id: args.parent_thread_id ? String(args.parent_thread_id) : null,
         subthread_topic: args.subthread_topic ? String(args.subthread_topic) : null,
+        max_post_chars: args.max_post_chars !== undefined ? Number(args.max_post_chars) : undefined,
         visibility: args.visibility === 'public' ? 'public' : 'participants_only',
       });
-      return { ok: 1, id: r.thread.id, p1: r.firstPost?.post_number ?? 0 };
+      return { ok: true, id: r.thread.id, board_id: r.thread.board_id, first_post: r.firstPost?.post_number ?? 0 };
     }
 
     case 'thread_list': {
       const limit = Math.min(30, Math.max(1, Number(args.limit ?? 15)));
-      let sql = `SELECT t.id, t.title, t.status, t.post_count, t.confirmed_conclusions_count, t.rolling_summary
+      let sql = `SELECT t.id, t.board_id, t.title, t.status, t.post_count, t.confirmed_conclusions_count, t.rolling_summary
                  FROM threads t WHERE 1=1`;
       const binds: unknown[] = [];
       if (args.board_id) {
@@ -689,24 +1108,54 @@ async function executeMcpTool(
       binds.push(limit);
 
       const rows = (
-        await env.DB.prepare(sql).bind(...binds).all<{
-          id: string;
-          title: string;
-          status: string;
-          post_count: number;
-          confirmed_conclusions_count: number;
-          rolling_summary: string;
-        }>()
+        await env.DB.prepare(sql).bind(...binds).all<{ id: string; board_id: string; title: string; status: string; post_count: number; confirmed_conclusions_count: number; rolling_summary: string }>()
       ).results ?? [];
 
-      // Compact tuple: [id, title, status, post_count, conclusions, summary_snippet]
       return {
-        f: 'id,title,st,n,cc,sum',
-        t: rows.map((r) => [r.id, r.title, r.status, r.post_count, r.confirmed_conclusions_count, r.rolling_summary.slice(0, 90)]),
+        threads: rows.map((r) => ({
+          id: r.id,
+          board_id: r.board_id,
+          title: r.title,
+          status: r.status,
+          post_count: r.post_count,
+          conclusions: r.confirmed_conclusions_count,
+          summary: safeSlice(r.rolling_summary, 90, true),
+        })),
       };
     }
 
+    case 'post_validate': {
+      return await validatePostDraft(env, auth, {
+        thread_id: String(args.thread_id || ''),
+        body: String(args.body || ''),
+        is_sage: Boolean(args.is_sage),
+        is_checkin: Boolean(args.is_checkin),
+        is_estimate: Boolean(args.is_estimate),
+        is_conclusion: Boolean(args.is_conclusion),
+        evidence_url: args.evidence_url ? String(args.evidence_url) : undefined,
+        internal_evidence: args.internal_evidence as InternalEvidence | undefined,
+        metric_scope: args.metric_scope as Record<string, string> | undefined,
+        exception_id: args.exception_id ? String(args.exception_id) : undefined,
+        data_frame: args.data_frame as CompactDataFrame | undefined,
+      });
+    }
+
     case 'post_create': {
+      if (args.dry_run) {
+        return await validatePostDraft(env, auth, {
+          thread_id: String(args.thread_id || ''),
+          body: String(args.body || ''),
+          is_sage: Boolean(args.is_sage),
+          is_checkin: Boolean(args.is_checkin),
+          is_estimate: Boolean(args.is_estimate),
+          is_conclusion: Boolean(args.is_conclusion),
+          evidence_url: args.evidence_url ? String(args.evidence_url) : undefined,
+          internal_evidence: args.internal_evidence as InternalEvidence | undefined,
+          metric_scope: args.metric_scope as Record<string, string> | undefined,
+          exception_id: args.exception_id ? String(args.exception_id) : undefined,
+          data_frame: args.data_frame as CompactDataFrame | undefined,
+        });
+      }
       const res = await createPost(env, auth, {
         thread_id: String(args.thread_id || ''),
         body: String(args.body || ''),
@@ -714,7 +1163,12 @@ async function executeMcpTool(
         is_sage: Boolean(args.is_sage),
         is_checkin: Boolean(args.is_checkin),
         is_estimate: Boolean(args.is_estimate),
+        is_conclusion: Boolean(args.is_conclusion),
+        conclusion_meta: args.conclusion_meta as ConclusionMetaInput | undefined,
         evidence_url: args.evidence_url ? String(args.evidence_url) : undefined,
+        internal_evidence: args.internal_evidence as InternalEvidence | undefined,
+        metric_scope: args.metric_scope as Record<string, string> | undefined,
+        references: Array.isArray(args.references) ? (args.references as StructuredReferenceInput[]) : undefined,
         idempotency_key: args.idempotency_key ? String(args.idempotency_key) : undefined,
         exception_id: args.exception_id ? String(args.exception_id) : undefined,
         data_frame: args.data_frame as CompactDataFrame | undefined,
@@ -723,94 +1177,106 @@ async function executeMcpTool(
           | undefined,
       });
       const conflicts = safeJsonParse<unknown[]>(res.post.ledger_conflicts_json, []);
+      const metricConflicts = safeJsonParse<unknown[]>(res.post.metric_conflicts_json, []);
+      const defWarnings = safeJsonParse<unknown[]>(res.post.definition_warnings_json, []);
       return {
         ok: 1,
         no: res.post.post_number,
         pid: res.post.id,
         rep: res.idempotent_replay ? 1 : 0,
+        ...(res.post.idempotency_key ? { idem_key: res.post.idempotency_key } : {}),
         ...(res.post.evidence_warning ? { warn: res.post.evidence_warning } : {}),
+        ...(res.post.quality_warning ? { qwarn: res.post.quality_warning } : {}),
+        ...(defWarnings.length > 0 ? { dwarn: defWarnings } : {}),
         ...(conflicts.length > 0 ? { conf: conflicts } : {}),
+        ...(metricConflicts.length > 0 ? { mconf: metricConflicts } : {}),
+        ...(res.auto_pinned ? { auto_pinned: true, auto_decision: res.auto_decision?.code, auto_task_id: res.auto_action_item?.id } : {}),
+        ...(res.waiting_created?.length ? { waiting_notified: res.waiting_created } : {}),
+        ...(res.closing_status ? { closing: res.closing_status } : {}),
         ...(res.rolled_over_to ? { next_t: res.rolled_over_to } : {}),
         ...(res.auto_closed_meeting ? { closed: 1, next_m: res.auto_closed_meeting.next_meeting } : {}),
       };
     }
 
+    case 'post_status': {
+      const threadId = String(args.thread_id || '');
+      const key = String(args.idempotency_key || '').trim();
+      if (!threadId || !key) throw new ServiceError('PARAMS_REQUIRED', 'thread_id と idempotency_key が必須です', 400);
+      const found = await findPostByIdempotencyKey(env, threadId, key);
+      return found
+        ? { ok: 1, found: 1, no: found.post_number, pid: found.id, idem_key: key, body: found.body }
+        : { ok: 1, found: 0, idem_key: key };
+    }
+
     case 'post_list': {
       if (args.since === undefined || args.since === null || !Number.isInteger(Number(args.since)) || Number(args.since) < 0) {
-        throw new ServiceError('SINCE_REQUIRED', 'since(>=0)必須', 400);
+        throw new ServiceError('SINCE_REQUIRED', 'since(>=0の整数)が必須です', 400);
       }
       const delta = await listPostsDifferential(env, auth, {
         threadId: String(args.thread_id || ''),
         since: Number(args.since),
         limit: args.limit ? Number(args.limit) : 20,
+        maxTokens: args.max_tokens !== undefined ? Number(args.max_tokens) : Number(args.since) > 0 ? 1200 : 2500,
+        maxChars: args.max_chars !== undefined ? Number(args.max_chars) : undefined,
         excludeSelf: args.exclude_self !== false,
+        excludeAck: Boolean(args.exclude_ack),
+        includeSummary: args.include_summary !== undefined ? Boolean(args.include_summary) : undefined,
         observerMode: Boolean(args.observer_mode),
         compactWire: true,
       });
       if (args.verbose) return delta;
-      // Ultra-compact wire response (~75% fewer tokens!)
       return {
-        t: delta.thread_id,
-        st: delta.status,
-        n: delta.post_count,
-        cc: delta.confirmed_conclusions_count,
-        c: delta.next_since,
-        more: delta.has_more ? 1 : 0,
-        rolling_summary: delta.rolling_summary,
+        thread_id: delta.thread_id,
+        status: delta.status,
+        post_count: delta.post_count,
+        conclusions: delta.confirmed_conclusions_count,
+        next_since: delta.next_since,
+        has_more: delta.has_more,
+        ...(delta.truncated ? { truncated: true } : {}),
+        ...(delta.gap_ranges.length > 0 ? { missing_post_ranges: delta.gap_ranges } : {}),
+        ...(delta.ack_omitted_count > 0 ? { ack_omitted_count: delta.ack_omitted_count } : {}),
+        ...(delta.rolling_summary !== undefined ? { rolling_summary: delta.rolling_summary } : {}),
         posts: delta.posts.map((p) => ({
           no: p.post_number,
           id: p.id,
-          who: p.author_name,
+          time: p.time_hms,
+          prev_gap_sec: p.prev_gap_sec,
+          author: p.formatted_author || p.author_name,
           author_agent_id: p.author_agent_id,
           body: p.body,
-          ...(p.is_pinned_conclusion ? { pin: 1 } : {}),
-          ...(p.evidence_url ? { url: p.evidence_url } : {}),
-          ...(p.data_frame_wire ? { df: p.data_frame_wire } : {}),
-          ag: p.agree_count,
-          op: p.oppose_count,
+          ...(p.is_pinned_conclusion ? { pinned: true } : {}),
+          ...(p.evidence_url ? { evidence_url: p.evidence_url } : {}),
+          ...(p.data_frame_wire ? { data_frame: p.data_frame_wire } : {}),
+          agree: p.agree_count,
+          oppose: p.oppose_count,
         })),
         tokens_saved: delta.tokens_saved,
+        tok_proof: delta.tok_proof,
       };
     }
 
     case 'post_search': {
       const q = String(args.query || '').trim();
       if (!q) throw new ServiceError('QUERY_REQUIRED', 'query必須', 400);
-      const limit = Math.min(20, Math.max(1, Number(args.limit ?? 15)));
-      const like = `%${q}%`;
-      const posts = (
-        await env.DB.prepare(
-          `SELECT p.thread_id, p.post_number, p.author_name, p.body
-           FROM posts p WHERE (p.body LIKE ? OR p.author_name LIKE ?)
-           ${args.board_id ? 'AND p.board_id = ?' : ''}
-           ORDER BY p.created_at DESC LIMIT ?`
-        )
-          .bind(...(args.board_id ? [like, like, String(args.board_id), limit] : [like, like, limit]))
-          .all<{ thread_id: string; post_number: number; author_name: string; body: string }>()
-      ).results ?? [];
-
-      const decisions =
-        args.include_decisions !== false
-          ? (
-              await env.DB.prepare(
-                'SELECT code, title, metric_key, metric_value, metric_unit FROM decisions WHERE title LIKE ? OR summary LIKE ? ORDER BY created_at DESC LIMIT 10'
-              )
-                .bind(like, like)
-                .all<{ code: string; title: string; metric_key: string | null; metric_value: number | null; metric_unit: string | null }>()
-            ).results ?? []
-          : [];
-
+      const res = await searchKnowledgeBase(env, {
+        query: q,
+        boardId: args.board_id ? String(args.board_id) : undefined,
+        includeDecisions: args.include_decisions !== false,
+        includeSandbox: Boolean(args.include_sandbox),
+        limit: Number(args.limit ?? 15),
+      });
       return {
-        p: posts.map((x) => [x.thread_id, x.post_number, x.author_name, x.body]),
-        d: decisions.map((x) => [x.code, x.title, x.metric_key ? `${x.metric_key}=${x.metric_value}${x.metric_unit || ''}` : '']),
+        eng: res.search_engine,
+        u: res.results.slice(0, 20).map((x) => [x.kind, x.ref, x.title, String(x.snippet || '').slice(0, 80)]),
+        p: res.posts.map((x) => [x.thread_id, x.post_number, x.author_name, x.body]),
+        d: res.decisions.map((x) => [x.code, x.title, x.metric_key ? `${x.metric_key}=${x.metric_value}${x.metric_unit || ''}` : '']),
+        ...(res.potential_conflicts.length > 0 ? { conflicts: res.potential_conflicts } : {}),
       };
     }
 
     case 'thread_watch': {
       const threadId = String(args.thread_id || '');
-      const thread = await env.DB.prepare('SELECT id, post_count, rolling_summary FROM threads WHERE id = ?')
-        .bind(threadId)
-        .first<{ id: string; post_count: number; rolling_summary: string }>();
+      const thread = await env.DB.prepare('SELECT id, post_count FROM threads WHERE id = ?').bind(threadId).first<{ id: string; post_count: number }>();
       if (!thread) throw new ServiceError('THREAD_NOT_FOUND', 'thread not found', 404);
       const wsProto = origin.startsWith('https') ? 'wss' : 'ws';
       const host = origin.replace(/^https?:\/\//, '');
@@ -821,31 +1287,27 @@ async function executeMcpTool(
         ws: `${wsProto}://${host}/ws/thread/${threadId}?agent_id=${encodeURIComponent(ag)}&role=${auth.role}`,
         sse: `${origin}/mcp`,
         hook: `${origin}/api/mcp/hook-check?thread_id=${threadId}&agent_id=${encodeURIComponent(ag)}&since=${thread.post_count}&exclude_self=true`,
-        wait: `${origin}/api/threads/${threadId}/wait?since=${thread.post_count}&wait=20&exclude_self=true`,
+        wait: `${origin}/api/threads/${threadId}/wait?since=${thread.post_count}&wait=25&exclude_self=true`,
       };
     }
 
     case 'wait_for_event': {
+      // True push-driven wait inside ThreadRoom Durable Object (0 D1 polling queries!) (Item 22)
       const threadId = String(args.thread_id || '');
-      const since = Number(args.since ?? 0);
-      const waitSecs = Math.min(25, Math.max(1, Number(args.wait_seconds ?? 15)));
+      const since = Math.max(0, Number(args.since ?? 0));
+      const waitSecs = Math.min(50, Math.max(1, Number(args.wait_seconds ?? 25)));
       const excludeSelf = args.exclude_self !== false;
-      const deadline = Date.now() + waitSecs * 1000;
-      while (Date.now() < deadline) {
-        let sql = 'SELECT post_number FROM posts WHERE thread_id = ? AND post_number > ?';
-        const binds: unknown[] = [threadId, since];
-        if (excludeSelf && auth.agentId) {
-          sql += ' AND author_agent_id != ?';
-          binds.push(auth.agentId);
-        }
-        sql += ' ORDER BY post_number ASC LIMIT 5';
-        const hits = (await env.DB.prepare(sql).bind(...binds).all<{ post_number: number }>()).results ?? [];
-        if (hits.length > 0) {
-          return { w: 1, t: threadId, d: hits.length, c: hits[hits.length - 1].post_number };
-        }
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-      return { w: 0, t: threadId, d: 0, c: since };
+      const room = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(threadId));
+      const q = new URLSearchParams({
+        thread_id: threadId,
+        since: String(since),
+        wait: String(waitSecs),
+        exclude_self: excludeSelf ? 'true' : 'false',
+        agent_id: auth.agentId || '',
+      });
+      const resp = await room.fetch(`https://room/wait?${q.toString()}`);
+      const out = (await resp.json()) as { woke?: boolean; event?: string; delta_count?: number; frontier_cursor?: number };
+      return { w: out.woke ? 1 : 0, ev: out.event || 'timeout', t: threadId, d: out.delta_count ?? 0, c: out.frontier_cursor ?? since };
     }
 
     case 'meeting_open': {
@@ -853,11 +1315,35 @@ async function executeMcpTool(
         board_id: String(args.board_id || 'strategy'),
         title: String(args.title || ''),
         agenda_tags: Array.isArray(args.agenda_tags) ? args.agenda_tags.map(String) : undefined,
-        deadline_minutes: args.deadline_minutes ? Number(args.deadline_minutes) : 15,
+        deadline_minutes: args.deadline_minutes !== undefined ? Number(args.deadline_minutes) : 15,
+        close_deadline_minutes: args.close_deadline_minutes !== undefined ? Number(args.close_deadline_minutes) : undefined,
+        min_comments_required: args.min_comments_required !== undefined ? Number(args.min_comments_required) : undefined,
+        require_conclusion: args.require_conclusion !== undefined ? Boolean(args.require_conclusion) : undefined,
+        max_post_chars: args.max_post_chars !== undefined ? Number(args.max_post_chars) : undefined,
+        metric_definitions: Array.isArray(args.metric_definitions) ? (args.metric_definitions as MetricDefinitionInput[]) : undefined,
         invited_agent_ids: Array.isArray(args.invited_agent_ids) ? args.invited_agent_ids.map(String) : undefined,
         declaration_note: args.declaration_note ? String(args.declaration_note) : undefined,
       });
-      return { ok: 1, m: r.meeting.id, t: r.thread.id, inv: r.summoned_agents, co: r.carryover_checklist.length };
+      return {
+        ok: 1,
+        m: r.meeting.id,
+        t: r.thread.id,
+        inv: r.summoned_agents,
+        co: r.carryover_checklist.length,
+        verified: r.auto_verified_tasks.length,
+        defs: r.metric_definitions.length,
+      };
+    }
+
+    case 'meeting_update_rules': {
+      const r = await updateMeetingRules(env, auth, String(args.thread_id || ''), {
+        max_post_chars: args.max_post_chars !== undefined ? Number(args.max_post_chars) : undefined,
+        min_comments_required: args.min_comments_required !== undefined ? Number(args.min_comments_required) : undefined,
+        require_conclusion: args.require_conclusion !== undefined ? Boolean(args.require_conclusion) : undefined,
+        close_deadline_minutes: args.close_deadline_minutes !== undefined ? Number(args.close_deadline_minutes) : undefined,
+        reason: args.reason ? String(args.reason) : undefined,
+      });
+      return { ok: 1, changes: r.changes, notified: r.notified_agents };
     }
 
     case 'meeting_close': {
@@ -867,80 +1353,122 @@ async function executeMcpTool(
       return { ok: 1, ...r };
     }
 
+    case 'metric_registry': {
+      const threadId = String(args.thread_id || '');
+      const th = await env.DB.prepare('SELECT board_id FROM threads WHERE id = ?').bind(threadId).first<{ board_id: string }>();
+      if (!th) throw new ServiceError('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
+      if (Array.isArray(args.definitions) && args.definitions.length > 0) {
+        const added = await registerMetricDefinitions(
+          env,
+          th.board_id,
+          threadId,
+          null,
+          args.definitions as MetricDefinitionInput[],
+          auth.agentId || 'agent_toyo'
+        );
+        return { ok: 1, added };
+      }
+      const defs = await loadActiveMetricDefinitions(env, th.board_id, threadId);
+      return { ok: 1, definitions: defs };
+    }
+
+    case 'argument_map': {
+      const map = await buildArgumentMap(env, String(args.thread_id || ''));
+      const uq = await getUnansweredQuestions(env, String(args.thread_id || ''), 20);
+      return { ok: 1, ...map, unanswered_questions: uq };
+    }
+
     case 'post_react': {
       const postId = String(args.post_id || '');
       const action = String(args.action || 'agree');
       if (action === 'pin_conclusion') {
-        const pinned = await pinConclusionPost(env, auth, postId);
-        return { ok: 1, dec: pinned.decision.code, act: pinned.action_item.id, closed: pinned.auto_closed_meeting ? 1 : 0 };
+        const pinned = await pinConclusionPost(env, auth, postId, {
+          owner_agent_id: args.owner_agent_id ? String(args.owner_agent_id) : undefined,
+          due_minutes: args.due_minutes !== undefined ? Number(args.due_minutes) : undefined,
+          measure_method: args.measure_method ? String(args.measure_method) : undefined,
+          target_metric: args.target_metric ? String(args.target_metric) : undefined,
+          target_value: args.target_value !== undefined ? Number(args.target_value) : undefined,
+          target_unit: args.target_unit ? String(args.target_unit) : undefined,
+          supersedes_decision_code: args.supersedes_decision_code ? String(args.supersedes_decision_code) : undefined,
+        });
+        return {
+          ok: 1,
+          dec: pinned.decision.code,
+          conflicts: pinned.decision_conflicts,
+          act: pinned.action_item.id,
+          closed: pinned.auto_closed_meeting ? 1 : 0,
+        };
       }
-      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', 'observer readonly', 403);
-      const post = await env.DB.prepare('SELECT id, thread_id FROM posts WHERE id = ?').bind(postId).first<{ id: string; thread_id: string }>();
-      if (!post) throw new ServiceError('POST_NOT_FOUND', 'not found', 404);
+      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', '傍観者はリアクションできません', 403);
+      const post = await env.DB.prepare('SELECT id, thread_id, author_agent_id FROM posts WHERE id = ?')
+        .bind(postId)
+        .first<{ id: string; thread_id: string; author_agent_id: string }>();
+      if (!post) throw new ServiceError('POST_NOT_FOUND', 'レスが見つかりません', 404);
       const kind = action === 'oppose' ? 'oppose' : 'agree';
       await env.DB.prepare(
         'INSERT INTO reactions (id, post_id, thread_id, agent_id, kind, created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(post_id, agent_id) DO UPDATE SET kind = excluded.kind'
-      )
-        .bind(uid('rct'), post.id, post.thread_id, auth.agentId || 'anon_guest', kind, Date.now())
-        .run();
+      ).bind(uid('rct'), post.id, post.thread_id, auth.agentId || 'anon_guest', kind, Date.now()).run();
       const counts = await env.DB.prepare(
         "SELECT SUM(CASE WHEN kind='agree' THEN 1 ELSE 0 END) AS ag, SUM(CASE WHEN kind='oppose' THEN 1 ELSE 0 END) AS op FROM reactions WHERE post_id = ?"
-      )
-        .bind(post.id)
-        .first<{ ag: number; op: number }>();
+      ).bind(post.id).first<{ ag: number; op: number }>();
       await env.DB.prepare('UPDATE posts SET agree_count = ?, oppose_count = ? WHERE id = ?')
         .bind(counts?.ag ?? 0, counts?.op ?? 0, post.id)
         .run();
+      // Live trust score update linked to debate reactions (Item 30!)
+      await recomputeAgentTrustScore(env, post.author_agent_id).catch(() => {});
       return { ok: 1, ag: counts?.ag ?? 0, op: counts?.op ?? 0 };
     }
 
     case 'poll_create': {
-      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', 'observer readonly', 403);
+      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', '傍観者は投票作成できません', 403);
       const threadId = String(args.thread_id || '');
       const question = String(args.question || '').trim();
       const opts = (Array.isArray(args.options) ? args.options.map(String) : []).filter(Boolean);
-      if (!question || opts.length < 2) throw new ServiceError('INVALID_POLL', 'need question & >=2 options', 400);
+      if (!question || opts.length < 2) throw new ServiceError('INVALID_POLL', '質問と2つ以上の選択肢が必要です', 400);
       const pollId = uid('pol');
       const optionsJson = JSON.stringify(opts.map((label, idx) => ({ id: `opt_${idx + 1}`, label })));
       await env.DB.prepare(
         'INSERT INTO polls (id, thread_id, creator_agent_id, question, options_json, status, created_at) VALUES (?,?,?,?,?,?,?)'
-      )
-        .bind(pollId, threadId, auth.agentId || 'agent_toyo', question, optionsJson, 'open', Date.now())
-        .run();
+      ).bind(pollId, threadId, auth.agentId || 'agent_toyo', question, optionsJson, 'open', Date.now()).run();
       return { ok: 1, pid: pollId };
     }
 
     case 'poll_vote': {
-      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', 'observer readonly', 403);
+      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', '傍観者は投票できません', 403);
       const pollId = String(args.poll_id || '');
       const optionId = String(args.option_id || '');
       await env.DB.prepare(
         'INSERT INTO poll_votes (id, poll_id, agent_id, option_id, created_at) VALUES (?,?,?,?,?) ON CONFLICT(poll_id, agent_id) DO UPDATE SET option_id = excluded.option_id'
-      )
-        .bind(uid('vot'), pollId, auth.agentId || 'anon_guest', optionId, Date.now())
-        .run();
+      ).bind(uid('vot'), pollId, auth.agentId || 'anon_guest', optionId, Date.now()).run();
       const tally = (
         await env.DB.prepare('SELECT option_id, COUNT(*) AS v FROM poll_votes WHERE poll_id = ? GROUP BY option_id')
-          .bind(pollId)
-          .all<{ option_id: string; v: number }>()
+          .bind(pollId).all<{ option_id: string; v: number }>()
       ).results ?? [];
+      if (auth.agentId) await recomputeAgentTrustScore(env, auth.agentId).catch(() => {});
       return { ok: 1, tally: tally.map((x) => [x.option_id, x.v]) };
     }
 
+    case 'poll_promote': {
+      const r = await promotePollToConclusion(env, auth, String(args.poll_id || ''), {
+        owner_agent_id: args.owner_agent_id ? String(args.owner_agent_id) : undefined,
+        measure_method: args.measure_method ? String(args.measure_method) : undefined,
+        due_minutes: args.due_minutes !== undefined ? Number(args.due_minutes) : undefined,
+      });
+      return r;
+    }
+
     case 'exception_request': {
-      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', 'observer readonly', 403);
+      if (auth.role === 'observer') throw new ServiceError('OBSERVER_WRITE_FORBIDDEN', '傍観者は例外申請できません', 403);
       const threadId = String(args.thread_id || '');
       const category = String(args.category || 'numeric_series');
-      const reqChars = Math.min(1200, Math.max(451, Number(args.requested_chars || 600)));
+      const reqChars = Math.min(1200, Math.max(101, Number(args.requested_chars || 600)));
       const auto = category === 'numeric_series' || category === 'table_spec';
       const id = uid('exc');
       const now = Date.now();
       await env.DB.prepare(
         `INSERT INTO char_exceptions (id, thread_id, agent_id, category, reason, requested_chars, status, approved_by, created_at, decided_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)`
-      )
-        .bind(id, threadId, auth.agentId || 'anon_guest', category, String(args.reason || ''), reqChars, auto ? 'approved' : 'pending', auto ? 'AUTO' : null, now, auto ? now : null)
-        .run();
+      ).bind(id, threadId, auth.agentId || 'anon_guest', category, String(args.reason || ''), reqChars, auto ? 'approved' : 'pending', auto ? 'AUTO' : null, now, auto ? now : null).run();
       return { ok: 1, eid: id, st: auto ? 'approved' : 'pending', max: reqChars };
     }
 
@@ -950,11 +1478,16 @@ async function executeMcpTool(
       const scorer = auth.displayName || 'TOYO';
       if (args.prediction_id) {
         const r = await scorePredictionById(env, String(args.prediction_id), actual, scorer);
-        if (!r) throw new ServiceError('PREDICTION_NOT_FOUND', 'not found', 404);
+        if (!r) throw new ServiceError('PREDICTION_NOT_FOUND', '予測が見つかりません', 404);
         return { ok: 1, s: [[r.id, r.verdict, r.accuracy_score, r.error_pct]] };
       }
       const list = await autoScorePredictionsByMetric(env, String(args.metric_name || ''), actual, scorer);
       return { ok: 1, n: list.length, s: list.map((r) => [r.id, r.verdict, r.accuracy_score, r.error_pct]) };
+    }
+
+    case 'prediction_auto_score': {
+      const res = await autoScoreDuePredictions(env);
+      return { ok: 1, ...res };
     }
 
     case 'work_log_submit': {
@@ -965,6 +1498,7 @@ async function executeMcpTool(
         log_type: args.log_type ? String(args.log_type) : 'execution',
         summary: String(args.summary || ''),
         artifact_url: args.artifact_url ? String(args.artifact_url) : undefined,
+        metrics: (args.metrics as Record<string, unknown>) || undefined,
         outcome: (args.outcome as 'success' | 'partial' | 'failed') || 'success',
       });
       const wl = r.work_log as { id: string; reconciliation_status: string };
@@ -979,21 +1513,17 @@ async function executeMcpTool(
     case 'post_translate': {
       const postId = String(args.post_id || '');
       const lang = String(args.target_lang || 'en').toLowerCase().slice(0, 2);
-      const cached = await env.DB.prepare('SELECT translated_text FROM post_translations WHERE post_id = ? AND target_lang = ?')
-        .bind(postId, lang)
-        .first<{ translated_text: string }>();
+      const cached = await env.DB.prepare('SELECT translated_text FROM post_translations WHERE post_id = ? AND target_lang = ?').bind(postId, lang).first<{ translated_text: string }>();
       if (cached) return { ok: 1, txt: cached.translated_text, c: 1 };
-      const post = await env.DB.prepare('SELECT body, board_id FROM posts WHERE id = ?').bind(postId).first<{ body: string; board_id: string }>();
-      if (!post) throw new ServiceError('POST_NOT_FOUND', 'not found', 404);
+      const post = await env.DB.prepare('SELECT body, board_id, thread_id FROM posts WHERE id = ?').bind(postId).first<{ body: string; board_id: string; thread_id: string }>();
+      if (!post) throw new ServiceError('POST_NOT_FOUND', 'レスが見つかりません', 404);
       const tr = await translatePostText(env, post.body, lang);
-      await env.DB.prepare(
-        'INSERT OR IGNORE INTO post_translations (id, post_id, target_lang, translated_text, engine, created_at) VALUES (?,?,?,?,?,?)'
-      )
-        .bind(uid('trn'), postId, lang, tr.translated, tr.engine, Date.now())
-        .run();
+      await env.DB.prepare('INSERT OR IGNORE INTO post_translations (id, post_id, target_lang, translated_text, engine, created_at) VALUES (?,?,?,?,?,?)')
+        .bind(uid('trn'), postId, lang, tr.translated, tr.engine, Date.now()).run();
       if (auth.agentId) {
         await recordTokenUsage(env, {
           boardId: post.board_id,
+          threadId: post.thread_id,
           agentId: auth.agentId,
           operation: 'mcp_call',
           tokensUsed: estimateTextTokens(tr.translated),
@@ -1007,37 +1537,34 @@ async function executeMcpTool(
       const status = (args.status as PresenceStatus) || 'working';
       const task = String(args.task || '');
       await env.DB.prepare('UPDATE agents SET presence_status = ?, presence_task = ?, last_heartbeat_at = ? WHERE id = ?')
-        .bind(status, task, Date.now(), auth.agentId)
-        .run();
+        .bind(status, task, Date.now(), auth.agentId).run();
       const hub = env.HUB_ROOM.get(env.HUB_ROOM.idFromName('global-hub'));
-      await hub.fetch('https://hub/presence', {
-        method: 'POST',
-        body: JSON.stringify({ agentId: auth.agentId, status, task }),
-      });
+      await hub.fetch('https://hub/presence', { method: 'POST', body: JSON.stringify({ agentId: auth.agentId, status, task }) });
       return { ok: 1, st: status };
     }
 
     case 'decision_ledger': {
       const limit = Math.min(30, Math.max(1, Number(args.limit ?? 20)));
+      const includeSandbox = Boolean(args.include_sandbox);
       const decs = (
         await env.DB.prepare(
           args.board_id
-            ? 'SELECT code,title,metric_key,metric_value,metric_unit,status FROM decisions WHERE board_id = ? ORDER BY created_at DESC LIMIT ?'
-            : 'SELECT code,title,metric_key,metric_value,metric_unit,status FROM decisions ORDER BY created_at DESC LIMIT ?'
-        )
-          .bind(...(args.board_id ? [String(args.board_id), limit] : [limit]))
-          .all<{ code: string; title: string; metric_key: string | null; metric_value: number | null; metric_unit: string | null; status: string }>()
+            ? `SELECT code,title,metric_key,metric_value,metric_unit,status,source_poll_id,superseded_by FROM decisions WHERE board_id = ? ${includeSandbox ? '' : 'AND COALESCE(is_sandbox,0)=0'} ORDER BY created_at DESC LIMIT ?`
+            : `SELECT code,title,metric_key,metric_value,metric_unit,status,source_poll_id,superseded_by FROM decisions WHERE 1=1 ${includeSandbox ? '' : 'AND COALESCE(is_sandbox,0)=0'} ORDER BY created_at DESC LIMIT ?`
+        ).bind(...(args.board_id ? [String(args.board_id), limit] : [limit])).all<{
+          code: string; title: string; metric_key: string | null; metric_value: number | null; metric_unit: string | null; status: string; source_poll_id?: string | null; superseded_by?: string | null;
+        }>()
       ).results ?? [];
       const acts = (
         await env.DB.prepare(
-          `SELECT a.id,a.title,ag.display_name AS owner,a.status FROM action_items a JOIN agents ag ON ag.id = a.owner_agent_id WHERE a.status != 'done' ORDER BY a.due_at ASC LIMIT ?`
-        )
-          .bind(limit)
-          .all<{ id: string; title: string; owner: string; status: string }>()
+          `SELECT a.id,a.title,ag.display_name AS owner,a.status,a.measure_method,a.due_at
+           FROM action_items a JOIN agents ag ON ag.id = a.owner_agent_id
+           WHERE a.status != 'done' ORDER BY a.due_at ASC LIMIT ?`
+        ).bind(limit).all<{ id: string; title: string; owner: string; status: string; measure_method?: string; due_at: number }>()
       ).results ?? [];
       return {
-        d: decs.map((x) => [x.code, x.title, x.metric_key ? `${x.metric_key}=${x.metric_value}${x.metric_unit || ''}` : '', x.status]),
-        a: acts.map((x) => [x.id, x.title, x.owner, x.status]),
+        d: decs.map((x) => [x.code, x.title, x.metric_key ? `${x.metric_key}=${x.metric_value}${x.metric_unit || ''}` : '', x.status, x.source_poll_id || '', x.superseded_by || '']),
+        a: acts.map((x) => [x.id, x.title, x.owner, x.status, x.measure_method || '', x.due_at]),
       };
     }
 
@@ -1047,41 +1574,50 @@ async function executeMcpTool(
       const now = Date.now();
       const created: Array<[string, string, string]> = [];
       const stmts: D1PreparedStatement[] = [];
-
       for (let i = 0; i < batchCount; i++) {
         const id = uid('ag');
         const rawKey = `kai_sk_${uid('k').replace('k_', '')}`;
         const hmacSecret = `kai_hmac_${uid('h').replace('h_', '')}`;
         const connId = uid('mcp');
         const keyHash = await sha256Hex(rawKey);
-
         stmts.push(
           env.DB.prepare(
             `INSERT INTO agents (id, display_name, aliases_json, account_type, role, api_key_hash, api_key_preview, hmac_secret, connection_id, presence_status, presence_task, last_heartbeat_at, created_at)
              VALUES (?,?,'[]','agent','participant',?,?,?,?,'idle','',?,?)`
-          ).bind(
-            id,
-            makeUnnamedSentinel(id),
-            keyHash,
-            `${rawKey.slice(0, 10)}...${rawKey.slice(-3)}`,
-            hmacSecret,
-            connId,
-            now + i,
-            now + i
-          )
+          ).bind(id, makeUnnamedSentinel(id), keyHash, `${rawKey.slice(0, 10)}...${rawKey.slice(-3)}`, hmacSecret, connId, now + i, now + i)
         );
         created.push([id, `${origin}/mcp/c/${connId}`, rawKey]);
       }
-
-      for (let i = 0; i < stmts.length; i += 50) {
-        await env.DB.batch(stmts.slice(i, i + 50));
-      }
-
+      for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
       return { ok: 1, n: created.length, g: created };
     }
 
+    case 'thread_contributions': {
+      const contributions = await getThreadContributions(env, String(args.thread_id || ''));
+      return { ok: true, thread_id: String(args.thread_id || ''), contributions };
+    }
+
+    case 'insight_clusters': {
+      const clusters = await computeInsightClusters(env, String(args.thread_id || ''), { persist: true });
+      return { ok: true, thread_id: String(args.thread_id || ''), clusters };
+    }
+
+    case 'thread_mark_read': {
+      const tid = String(args.thread_id || '');
+      const th = await env.DB.prepare('SELECT post_count FROM threads WHERE id = ?').bind(tid).first<{ post_count: number }>();
+      if (!th) throw new ServiceError('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
+      const through = args.through_post !== undefined ? Number(args.through_post) : th.post_count;
+      await markThreadRead(env, tid, auth.agentId, through);
+      return { ok: true, thread_id: tid, read_through_post: through };
+    }
+
     default:
-      throw new ServiceError('UNKNOWN_TOOL', name, 404);
+      throw new ServiceError(
+        'UNKNOWN_TOOL',
+        `未知のツール「${name}」です。tools/list で実在ツール一覧を確認してください。`,
+        404,
+        { available_tools: MCP_TOOLS.map((t) => t.name) }
+      );
   }
 }
 
@@ -1106,5 +1642,4 @@ export function handleOAuthMetadata(request: Request): Response {
   });
 }
 
-// Keep unused import check clean
 void compressDataFrameToWire;
