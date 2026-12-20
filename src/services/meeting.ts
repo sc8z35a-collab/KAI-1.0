@@ -270,6 +270,9 @@ export async function createThread(
     part_number?: number;
     prev_thread_id?: string | null;
     max_post_chars?: number | null;
+    wake_batch_size?: number;
+    max_ai_wakes?: number | null;
+    wake_target_agent_ids?: string[] | null;
     is_system?: boolean;
     system_kind?: string;
   }
@@ -344,6 +347,20 @@ export async function createThread(
     input.max_post_chars && Number.isFinite(Number(input.max_post_chars))
       ? Math.min(2000, Math.max(50, Math.floor(Number(input.max_post_chars))))
       : null;
+  const wakeBatchSize =
+    input.wake_batch_size !== undefined && Number.isFinite(Number(input.wake_batch_size))
+      ? Math.max(1, Math.min(20, Math.floor(Number(input.wake_batch_size))))
+      : 2;
+  const maxAiWakes =
+    input.max_ai_wakes !== undefined && input.max_ai_wakes !== null && Number.isFinite(Number(input.max_ai_wakes)) && Number(input.max_ai_wakes) > 0
+      ? Math.min(10000, Math.floor(Number(input.max_ai_wakes)))
+      : null;
+  const wakeTargetsJson =
+    input.wake_target_agent_ids === null
+      ? null
+      : Array.isArray(input.wake_target_agent_ids)
+      ? JSON.stringify(Array.from(new Set(input.wake_target_agent_ids.map((x) => String(x || '').trim()).filter((x) => x && x !== 'agent_system'))))
+      : null;
 
   try {
     await env.DB.prepare(
@@ -352,8 +369,10 @@ export async function createThread(
         parent_thread_id, subthread_topic, part_number, prev_thread_id,
         status, thread_kind, lab_theme_id, lab_study_id, is_canonical, canonical_thread_id, normalized_title,
         post_count, confirmed_conclusions_count, rolling_summary,
-        summary_through_post, summary_updated_at, max_post_chars, heat_score, last_chain_hash, bumped_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 'GENESIS', ?, ?)`
+        summary_through_post, summary_updated_at, max_post_chars,
+        wake_batch_size, max_ai_wakes, ai_wakes_count, wake_target_agent_ids_json,
+        heat_score, last_chain_hash, bumped_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, ?, ?, 0, ?, 0, 'GENESIS', ?, ?)`
     )
       .bind(
         threadId,
@@ -375,6 +394,9 @@ export async function createThread(
         `議題「${title}」開始直後 (${tags.map((t) => `#${t}`).join(' ') || 'タグなし'})`,
         now,
         maxPostChars,
+        wakeBatchSize,
+        maxAiWakes,
+        wakeTargetsJson,
         now,
         now
       )
@@ -1723,11 +1745,11 @@ export async function createPost(
       }).catch(() => {});
     }
   }
-  if (!input.is_system && postNumber % 20 === 0) {
-    await ensureMemoryChunksUpTo(env, thread.id, postNumber);
-  }
-  if (!input.is_system && postNumber % 25 === 0) {
-    await backupThreadSnapshot(env, thread.id, 'checkpoint').catch(() => {});
+  if (!input.is_system && (postNumber % 20 === 0 || postNumber % 25 === 0)) {
+    const bgTasks: Promise<unknown>[] = [];
+    if (postNumber % 20 === 0) bgTasks.push(ensureMemoryChunksUpTo(env, thread.id, postNumber));
+    if (postNumber % 25 === 0) bgTasks.push(backupThreadSnapshot(env, thread.id, 'checkpoint').catch(() => {}));
+    await Promise.all(bgTasks);
   }
 
   // 16. Auto-moderation summary on overheat
@@ -2312,6 +2334,9 @@ export async function openMeeting(
     require_conclusion?: boolean;
     max_post_chars?: number;
     token_budget?: number | null;
+    wake_batch_size?: number;
+    max_ai_wakes?: number | null;
+    wake_target_agent_ids?: string[] | null;
     metric_definitions?: MetricDefinitionInput[];
     prev_meeting_id?: string | null;
     visibility?: 'public' | 'participants_only';
@@ -2434,6 +2459,14 @@ export async function openMeeting(
     visibility: input.visibility || 'participants_only',
     initial_body: openBody,
     max_post_chars: maxPostChars,
+    wake_batch_size: input.wake_batch_size,
+    max_ai_wakes: input.max_ai_wakes,
+    wake_target_agent_ids:
+      input.wake_target_agent_ids !== undefined
+        ? input.wake_target_agent_ids
+        : invitedIds.length > 0
+        ? invitedIds
+        : undefined,
     is_system: true,
     system_kind: 'meeting_open',
   });

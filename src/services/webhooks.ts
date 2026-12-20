@@ -1,5 +1,6 @@
 import { AuthError } from '../auth';
 import {
+  DEFAULT_WAKE_BATCH_SIZE,
   WEBHOOK_COALESCE_WINDOW_MS,
   WEBHOOK_MAX_ATTEMPTS,
   WEBHOOK_RETRY_BACKOFF_MS,
@@ -25,6 +26,8 @@ export interface AgentEventRow {
   agent_id: string;
   thread_id: string;
   post_no: number;
+  post_no_start?: number;
+  post_no_end?: number;
   event_type: WebhookTrigger;
   mentioned_agent_ids_json: string;
   coalesced_count: number;
@@ -49,9 +52,18 @@ export interface WebhookPayload {
   event_id: string;
   thread_id: string;
   post_no: number;
+  post_no_start: number;
+  post_no_end: number;
+  post_range: string;
   event_type: WebhookTrigger;
   mentioned_agent_ids: string[];
   created_at: number;
+}
+
+export function formatPostRange(start: number, end: number): string {
+  const s = Math.max(0, Math.floor(Number(start || 0)));
+  const e = Math.max(s, Math.floor(Number(end || s)));
+  return s === e ? String(s) : `${s}-${e}`;
 }
 
 export interface MeetingEventStats {
@@ -150,11 +162,24 @@ function normalizeTriggers(raw: unknown): WebhookTrigger[] {
   return clean;
 }
 
-export function buildWebhookPayload(evt: Pick<AgentEventRow, 'event_id' | 'thread_id' | 'post_no' | 'event_type' | 'mentioned_agent_ids_json' | 'created_at'>): WebhookPayload {
+export function buildWebhookPayload(
+  evt: Pick<
+    AgentEventRow,
+    'event_id' | 'thread_id' | 'post_no' | 'post_no_start' | 'post_no_end' | 'coalesced_post_nos_json' | 'event_type' | 'mentioned_agent_ids_json' | 'created_at'
+  >
+): WebhookPayload {
+  const coalescedNos = safeJsonParse<number[]>(evt.coalesced_post_nos_json || '[]', [])
+    .map((n) => Number(n))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const start = Number(evt.post_no_start || (coalescedNos.length > 0 ? Math.min(...coalescedNos) : evt.post_no || 0));
+  const end = Number(evt.post_no_end || (coalescedNos.length > 0 ? Math.max(...coalescedNos) : evt.post_no || start));
   return {
     event_id: evt.event_id,
     thread_id: evt.thread_id,
-    post_no: evt.post_no,
+    post_no: end || evt.post_no,
+    post_no_start: start,
+    post_no_end: end,
+    post_range: formatPostRange(start, end),
     event_type: evt.event_type,
     mentioned_agent_ids: safeJsonParse<string[]>(evt.mentioned_agent_ids_json, []),
     created_at: evt.created_at,
@@ -267,7 +292,7 @@ async function sendSignedWebhook(
   const signature = await signWebhookPayload(webhook.signing_secret, tsSec, rawBody);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 2500);
   try {
     const res = await fetch(webhook.webhook_url, {
       method: 'POST',
@@ -289,6 +314,114 @@ async function sendSignedWebhook(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function getThreadWakeConfig(
+  env: Env,
+  threadId: string
+): Promise<{
+  thread_id: string;
+  wake_batch_size: number;
+  max_ai_wakes: number | null;
+  ai_wakes_count: number;
+  wake_target_agent_ids: string[] | null;
+  wake_cap_reached: boolean;
+}> {
+  const row = await env.DB.prepare(
+    'SELECT id, wake_batch_size, max_ai_wakes, ai_wakes_count, wake_target_agent_ids_json FROM threads WHERE id = ?'
+  )
+    .bind(threadId)
+    .first<{
+      id: string;
+      wake_batch_size: number | null;
+      max_ai_wakes: number | null;
+      ai_wakes_count: number | null;
+      wake_target_agent_ids_json: string | null;
+    }>();
+  if (!row) {
+    throw new AuthError('THREAD_NOT_FOUND', `スレッド(${threadId})が見つかりません`, 404);
+  }
+  const batchSize = Math.max(1, Math.min(20, Number(row.wake_batch_size || DEFAULT_WAKE_BATCH_SIZE)));
+  const maxWakes = row.max_ai_wakes !== null && row.max_ai_wakes !== undefined && Number(row.max_ai_wakes) > 0
+    ? Math.floor(Number(row.max_ai_wakes))
+    : null;
+  const count = Math.max(0, Number(row.ai_wakes_count || 0));
+  const targets =
+    row.wake_target_agent_ids_json !== null && row.wake_target_agent_ids_json !== undefined
+      ? safeJsonParse<string[]>(row.wake_target_agent_ids_json, [])
+      : null;
+  return {
+    thread_id: row.id,
+    wake_batch_size: batchSize,
+    max_ai_wakes: maxWakes,
+    ai_wakes_count: count,
+    wake_target_agent_ids: targets,
+    wake_cap_reached: maxWakes !== null && count >= maxWakes,
+  };
+}
+
+export async function updateThreadWakeConfig(
+  env: Env,
+  auth: AuthContext,
+  threadId: string,
+  input: {
+    wake_batch_size?: number;
+    max_ai_wakes?: number | null;
+    wake_target_agent_ids?: string[] | null;
+  }
+): Promise<{
+  thread_id: string;
+  wake_batch_size: number;
+  max_ai_wakes: number | null;
+  ai_wakes_count: number;
+  wake_target_agent_ids: string[] | null;
+  wake_cap_reached: boolean;
+}> {
+  if (!auth.authenticated || !auth.agentId) {
+    throw new AuthError('AUTH_REQUIRED', '認証が必要です', 401);
+  }
+  if (auth.role === 'observer') {
+    throw new AuthError('OBSERVER_WRITE_FORBIDDEN', '傍観者は設定変更できません', 403);
+  }
+  const current = await getThreadWakeConfig(env, threadId);
+  const nextBatch =
+    input.wake_batch_size !== undefined && Number.isFinite(Number(input.wake_batch_size))
+      ? Math.max(1, Math.min(20, Math.floor(Number(input.wake_batch_size))))
+      : current.wake_batch_size;
+  const nextMax =
+    input.max_ai_wakes === null
+      ? null
+      : input.max_ai_wakes !== undefined && Number.isFinite(Number(input.max_ai_wakes))
+      ? Number(input.max_ai_wakes) > 0
+        ? Math.min(10000, Math.floor(Number(input.max_ai_wakes)))
+        : null
+      : current.max_ai_wakes;
+  const nextTargets =
+    input.wake_target_agent_ids === null
+      ? null
+      : Array.isArray(input.wake_target_agent_ids)
+      ? Array.from(new Set(input.wake_target_agent_ids.map((x) => String(x || '').trim()).filter((x) => x && x !== 'agent_system')))
+      : current.wake_target_agent_ids;
+
+  await env.DB.prepare(
+    'UPDATE threads SET wake_batch_size = ?, max_ai_wakes = ?, wake_target_agent_ids_json = ? WHERE id = ?'
+  )
+    .bind(
+      nextBatch,
+      nextMax,
+      nextTargets === null ? null : JSON.stringify(nextTargets),
+      threadId
+    )
+    .run();
+
+  return {
+    thread_id: threadId,
+    wake_batch_size: nextBatch,
+    max_ai_wakes: nextMax,
+    ai_wakes_count: current.ai_wakes_count,
+    wake_target_agent_ids: nextTargets,
+    wake_cap_reached: nextMax !== null && current.ai_wakes_count >= nextMax,
+  };
 }
 
 async function dispatchEventNow(
@@ -336,12 +469,23 @@ async function dispatchEventNow(
   return 'retry_wait';
 }
 
+function expandRangePostNos(start: number, end: number): number[] {
+  const s = Math.max(1, Math.floor(start));
+  const e = Math.max(s, Math.floor(end));
+  const out: number[] = [];
+  for (let i = s; i <= e && out.length < 50; i++) out.push(i);
+  return out;
+}
+
 /**
- * Emit durable agent event(s) for a thread action and push signed Webhooks with:
- * - Zero post body in payload
+ * Emit durable agent event(s) for a thread action and push signed Webhooks in parallel with:
+ * - Zero post body in payload (includes thread_id, post_no_start..post_no_end / post_range, event_type)
+ * - 2-post batch accumulator per (agent, thread) for regular non-mention posts (1 post = buffered, 0 wakes!)
+ * - Immediate 1-post wake for explicit @mentions (folding any buffered range)
+ * - Per-thread selectable targets (wake_target_agent_ids) & AI wake cap (when reached -> mentioned_only ONLY)
  * - Budget-mode restriction (when exceeded -> mentioned_only ONLY)
- * - Leading-edge immediate send (<10s latency) + 60s same-thread coalescing window
- * - Exponential backoff retry tracking up to 5 attempts
+ * - Leading-edge immediate send + 60s same-thread coalescing window
+ * - Parallel HTTP dispatch via Promise.allSettled for minimum latency
  */
 export async function emitThreadEvent(
   env: Env,
@@ -355,12 +499,31 @@ export async function emitThreadEvent(
     excludeAgentId?: string | null;
     isConclusionCandidate?: boolean;
   }
-): Promise<{ emitted: number; delivered: number; coalesced: number; retry_queued: number; budget_restricted: boolean }> {
+): Promise<{
+  emitted: number;
+  delivered: number;
+  coalesced: number;
+  buffered: number;
+  retry_queued: number;
+  budget_restricted: boolean;
+  wake_cap_restricted: boolean;
+}> {
   const now = Date.now();
-  const [meeting, hooksRes] = await Promise.all([
+  const [meeting, threadCfg, hooksRes] = await Promise.all([
     env.DB.prepare('SELECT status, token_budget, tokens_consumed, budget_mode FROM meetings WHERE thread_id = ?')
       .bind(params.threadId)
       .first<{ status: string; token_budget: number | null; tokens_consumed: number; budget_mode: string }>(),
+    env.DB.prepare(
+      'SELECT wake_batch_size, max_ai_wakes, ai_wakes_count, wake_target_agent_ids_json FROM threads WHERE id = ?'
+    )
+      .bind(params.threadId)
+      .first<{
+        wake_batch_size: number | null;
+        max_ai_wakes: number | null;
+        ai_wakes_count: number | null;
+        wake_target_agent_ids_json: string | null;
+      }>()
+      .catch(() => null),
     env.DB.prepare('SELECT * FROM agent_webhooks WHERE enabled = 1').all<AgentWebhookRow>(),
   ]);
 
@@ -372,24 +535,46 @@ export async function emitThreadEvent(
         meeting!.token_budget > 0 &&
         Number(meeting!.tokens_consumed || 0) >= Number(meeting!.token_budget)));
 
+  const wakeBatchSize = Math.max(1, Math.min(20, Number(threadCfg?.wake_batch_size || DEFAULT_WAKE_BATCH_SIZE)));
+  const maxAiWakes =
+    threadCfg?.max_ai_wakes !== null && threadCfg?.max_ai_wakes !== undefined && Number(threadCfg.max_ai_wakes) > 0
+      ? Math.floor(Number(threadCfg.max_ai_wakes))
+      : null;
+  const currentAiWakes = Math.max(0, Number(threadCfg?.ai_wakes_count || 0));
+  const wakeCapReached = maxAiWakes !== null && currentAiWakes >= maxAiWakes;
+  let remainingWakes = maxAiWakes !== null ? Math.max(0, maxAiWakes - currentAiWakes) : Infinity;
+
+  const threadTargets =
+    threadCfg?.wake_target_agent_ids_json !== null && threadCfg?.wake_target_agent_ids_json !== undefined
+      ? new Set(safeJsonParse<string[]>(threadCfg.wake_target_agent_ids_json, []).filter((id) => id && id !== 'agent_system'))
+      : null;
+
   const hooksByAgent = new Map<string, AgentWebhookRow>();
   for (const h of hooksRes.results ?? []) hooksByAgent.set(h.agent_id, h);
 
   const mentionedSet = new Set((params.mentionedAgentIds || []).filter((id) => id && id !== 'agent_system' && id !== params.excludeAgentId));
-  const explicitTargets = params.targetAgentIds ? new Set(params.targetAgentIds.filter((id) => id && id !== 'agent_system' && id !== params.excludeAgentId)) : null;
+  const explicitTargets = params.targetAgentIds
+    ? new Set(params.targetAgentIds.filter((id) => id && id !== 'agent_system' && id !== params.excludeAgentId))
+    : null;
 
   // Determine which agents should receive an event and with what event_type
   const recipientEventType = new Map<string, WebhookTrigger>();
 
   if (params.kind === 'thread_opened') {
-    // Strictly respect selected invitees; never wake unselected agents!
-    if (!explicitTargets || explicitTargets.size === 0 || budgetExceeded) {
-      return { emitted: 0, delivered: 0, coalesced: 0, retry_queued: 0, budget_restricted: budgetExceeded };
+    if (!explicitTargets || explicitTargets.size === 0 || budgetExceeded || wakeCapReached) {
+      return {
+        emitted: 0,
+        delivered: 0,
+        coalesced: 0,
+        buffered: 0,
+        retry_queued: 0,
+        budget_restricted: budgetExceeded,
+        wake_cap_restricted: wakeCapReached,
+      };
     }
     for (const agentId of explicitTargets) {
       const hook = hooksByAgent.get(agentId);
       if (!hook) {
-        // Record durable event so invited agent can recover via GET /events even without Webhook URL
         recipientEventType.set(agentId, 'thread_opened');
       } else {
         const triggers = safeJsonParse<WebhookTrigger[]>(hook.triggers_json, []);
@@ -399,14 +584,32 @@ export async function emitThreadEvent(
       }
     }
   } else if (params.kind === 'conclusion_candidate') {
-    if (budgetExceeded) {
-      return { emitted: 0, delivered: 0, coalesced: 0, retry_queued: 0, budget_restricted: true };
+    if (budgetExceeded || wakeCapReached) {
+      return {
+        emitted: 0,
+        delivered: 0,
+        coalesced: 0,
+        buffered: 0,
+        retry_queued: 0,
+        budget_restricted: budgetExceeded,
+        wake_cap_restricted: wakeCapReached,
+      };
     }
-    if (params.scopeToTargetsOnly) {
-      if (!explicitTargets || explicitTargets.size === 0) {
-        return { emitted: 0, delivered: 0, coalesced: 0, retry_queued: 0, budget_restricted: false };
+    if (params.scopeToTargetsOnly || threadTargets !== null) {
+      const allowedSet = params.scopeToTargetsOnly ? explicitTargets : threadTargets;
+      if (!allowedSet || allowedSet.size === 0) {
+        return {
+          emitted: 0,
+          delivered: 0,
+          coalesced: 0,
+          buffered: 0,
+          retry_queued: 0,
+          budget_restricted: false,
+          wake_cap_restricted: false,
+        };
       }
-      for (const agentId of explicitTargets) {
+      for (const agentId of allowedSet) {
+        if (agentId === params.excludeAgentId) continue;
         const hook = hooksByAgent.get(agentId);
         if (!hook) {
           recipientEventType.set(agentId, 'conclusion_candidate');
@@ -427,18 +630,22 @@ export async function emitThreadEvent(
       }
     }
   } else {
-    // post_created
-    const candidateAgents = params.scopeToTargetsOnly
-      ? new Set<string>([...mentionedSet, ...(explicitTargets || [])])
-      : new Set<string>([...mentionedSet, ...hooksByAgent.keys()]);
+    // post_created: strictly restrict non-mention recipients if scopeToTargetsOnly or threadTargets configured
+    const nonMentionPool = params.scopeToTargetsOnly
+      ? Array.from(explicitTargets || [])
+      : threadTargets !== null
+      ? Array.from(threadTargets)
+      : Array.from(hooksByAgent.keys());
+    const candidateAgents = new Set<string>([...mentionedSet, ...nonMentionPool]);
+
     for (const agentId of candidateAgents) {
       if (agentId === 'agent_system' || agentId === params.excludeAgentId) continue;
       const hook = hooksByAgent.get(agentId);
       const triggers = hook ? safeJsonParse<WebhookTrigger[]>(hook.triggers_json, []) : [];
       const isMentioned = mentionedSet.has(agentId);
 
-      // When meeting token budget exceeded -> ONLY wake mentioned_only!
-      if (budgetExceeded) {
+      // When meeting token budget OR thread AI wake cap reached -> ONLY wake mentioned_only!
+      if (budgetExceeded || wakeCapReached) {
         if (isMentioned && (!hook || triggers.includes('mentioned_only') || triggers.includes('all_posts'))) {
           recipientEventType.set(agentId, 'mentioned_only');
         }
@@ -470,13 +677,77 @@ export async function emitThreadEvent(
   }
 
   let emitted = 0;
-  let delivered = 0;
   let coalesced = 0;
-  let retryQueued = 0;
+  let buffered = 0;
+  let wakeCapRestricted = wakeCapReached;
   const mentionedList = Array.from(mentionedSet);
+  const toDispatch: Array<{ evt: AgentEventRow; hook: AgentWebhookRow }> = [];
 
   for (const [agentId, evtType] of recipientEventType.entries()) {
     const hook = hooksByAgent.get(agentId);
+    const isImmediate =
+      params.kind !== 'post_created' ||
+      evtType === 'mentioned_only' ||
+      evtType === 'conclusion_candidate' ||
+      params.scopeToTargetsOnly;
+
+    let rangeStart = params.postNo;
+    let rangeEnd = params.postNo;
+    let postNos = [params.postNo];
+
+    const buf =
+      params.kind === 'post_created'
+        ? await env.DB.prepare(
+            'SELECT pending_count, range_start, range_end FROM webhook_new_post_buffers WHERE agent_id = ? AND thread_id = ?'
+          )
+            .bind(agentId, params.threadId)
+            .first<{ pending_count: number; range_start: number; range_end: number }>()
+            .catch(() => null)
+        : null;
+
+    if (params.kind === 'post_created' && !isImmediate) {
+      const nextCount = Number(buf?.pending_count || 0) + 1;
+      const nextStart = buf && buf.range_start > 0 ? Math.min(buf.range_start, params.postNo) : params.postNo;
+      const nextEnd = buf && buf.range_end > 0 ? Math.max(buf.range_end, params.postNo) : params.postNo;
+      if (nextCount < wakeBatchSize) {
+        await env.DB.prepare(
+          `INSERT INTO webhook_new_post_buffers (agent_id, thread_id, pending_count, range_start, range_end, event_type, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(agent_id, thread_id) DO UPDATE SET
+             pending_count = excluded.pending_count,
+             range_start = excluded.range_start,
+             range_end = excluded.range_end,
+             event_type = excluded.event_type,
+             updated_at = excluded.updated_at`
+        )
+          .bind(agentId, params.threadId, nextCount, nextStart, nextEnd, evtType, now)
+          .run();
+        buffered++;
+        continue;
+      }
+      // Threshold reached (e.g. 2 posts!) -> flush range and clear buffer
+      rangeStart = nextStart;
+      rangeEnd = nextEnd;
+      postNos = expandRangePostNos(rangeStart, rangeEnd);
+      await env.DB.prepare('DELETE FROM webhook_new_post_buffers WHERE agent_id = ? AND thread_id = ?')
+        .bind(agentId, params.threadId)
+        .run();
+    } else if (buf && buf.pending_count > 0) {
+      // Fold any buffered regular posts into this immediate mention/conclusion wake
+      rangeStart = Math.min(buf.range_start || params.postNo, params.postNo);
+      rangeEnd = Math.max(buf.range_end || params.postNo, params.postNo);
+      postNos = expandRangePostNos(rangeStart, rangeEnd);
+      await env.DB.prepare('DELETE FROM webhook_new_post_buffers WHERE agent_id = ? AND thread_id = ?')
+        .bind(agentId, params.threadId)
+        .run();
+    }
+
+    // Enforce remaining per-thread AI wake cap for non-mention events
+    if (evtType !== 'mentioned_only' && remainingWakes <= 0) {
+      wakeCapRestricted = true;
+      continue;
+    }
+
     const win = await env.DB.prepare(
       'SELECT last_dispatched_at, window_expires_at, pending_event_id FROM webhook_coalesce_windows WHERE agent_id = ? AND thread_id = ?'
     )
@@ -492,18 +763,24 @@ export async function emitThreadEvent(
           .first<AgentEventRow>();
         if (pending && pending.delivery_status === 'coalescing') {
           const mergedMentions = Array.from(new Set([...safeJsonParse<string[]>(pending.mentioned_agent_ids_json, []), ...mentionedList]));
-          const mergedPostNos = Array.from(new Set([...safeJsonParse<number[]>(pending.coalesced_post_nos_json, []), params.postNo]));
+          const prevNos = safeJsonParse<number[]>(pending.coalesced_post_nos_json, []);
+          const mergedPostNos = Array.from(new Set([...prevNos, ...postNos])).sort((a, b) => a - b);
+          const mergedStart = mergedPostNos.length > 0 ? Math.min(...mergedPostNos) : Math.min(pending.post_no_start || pending.post_no, rangeStart);
+          const mergedEnd = mergedPostNos.length > 0 ? Math.max(...mergedPostNos) : Math.max(pending.post_no_end || pending.post_no, rangeEnd);
           const nextType = higherPriority(pending.event_type, evtType);
           await env.DB.prepare(
             `UPDATE agent_events
-             SET post_no = ?, event_type = ?, mentioned_agent_ids_json = ?,
-                 coalesced_count = coalesced_count + 1, coalesced_post_nos_json = ?, updated_at = ?
+             SET post_no = ?, post_no_start = ?, post_no_end = ?, event_type = ?, mentioned_agent_ids_json = ?,
+                 coalesced_count = ?, coalesced_post_nos_json = ?, updated_at = ?
              WHERE event_id = ?`
           )
             .bind(
-              Math.max(pending.post_no, params.postNo),
+              mergedEnd,
+              mergedStart,
+              mergedEnd,
               nextType,
               JSON.stringify(mergedMentions),
+              mergedPostNos.length,
               JSON.stringify(mergedPostNos),
               now,
               pending.event_id
@@ -515,23 +792,25 @@ export async function emitThreadEvent(
         }
       }
 
-      // Open trailing coalescing batch row within the 60s window
       const batchEventId = uid('evt');
       await env.DB.prepare(
         `INSERT INTO agent_events (
-          event_id, agent_id, thread_id, post_no, event_type, mentioned_agent_ids_json,
+          event_id, agent_id, thread_id, post_no, post_no_start, post_no_end, event_type, mentioned_agent_ids_json,
           coalesced_count, coalesced_post_nos_json, delivery_status, attempt_count, next_retry_at,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'coalescing', 0, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'coalescing', 0, ?, ?, ?)`
       )
         .bind(
           batchEventId,
           agentId,
           params.threadId,
-          params.postNo,
+          rangeEnd,
+          rangeStart,
+          rangeEnd,
           evtType,
           JSON.stringify(mentionedList),
-          JSON.stringify([params.postNo]),
+          postNos.length,
+          JSON.stringify(postNos),
           win!.window_expires_at,
           now,
           now
@@ -552,18 +831,21 @@ export async function emitThreadEvent(
     const initialStatus = hook ? 'pending' : 'pull_only';
     await env.DB.prepare(
       `INSERT INTO agent_events (
-        event_id, agent_id, thread_id, post_no, event_type, mentioned_agent_ids_json,
+        event_id, agent_id, thread_id, post_no, post_no_start, post_no_end, event_type, mentioned_agent_ids_json,
         coalesced_count, coalesced_post_nos_json, delivery_status, attempt_count, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
     )
       .bind(
         eventId,
         agentId,
         params.threadId,
-        params.postNo,
+        rangeEnd,
+        rangeStart,
+        rangeEnd,
         evtType,
         JSON.stringify(mentionedList),
-        JSON.stringify([params.postNo]),
+        postNos.length,
+        JSON.stringify(postNos),
         initialStatus,
         now,
         now
@@ -573,7 +855,10 @@ export async function emitThreadEvent(
 
     if (!hook) continue;
 
-    // Leading-edge immediate send (<10s latency) & open 60s coalescing window
+    if (evtType !== 'mentioned_only' && remainingWakes < Infinity) {
+      remainingWakes--;
+    }
+
     await env.DB.prepare(
       `INSERT INTO webhook_coalesce_windows (agent_id, thread_id, last_dispatched_at, window_expires_at, pending_event_id)
        VALUES (?, ?, ?, ?, NULL)
@@ -585,17 +870,64 @@ export async function emitThreadEvent(
       .bind(agentId, params.threadId, now, now + WEBHOOK_COALESCE_WINDOW_MS)
       .run();
 
-    const createdEvt = await env.DB.prepare('SELECT * FROM agent_events WHERE event_id = ?')
-      .bind(eventId)
-      .first<AgentEventRow>();
-    if (!createdEvt) continue;
-
-    const status = await dispatchEventNow(env, createdEvt, hook);
-    if (status === 'delivered') delivered++;
-    else retryQueued++;
+    toDispatch.push({
+      hook,
+      evt: {
+        seq_no: 0,
+        event_id: eventId,
+        agent_id: agentId,
+        thread_id: params.threadId,
+        post_no: rangeEnd,
+        post_no_start: rangeStart,
+        post_no_end: rangeEnd,
+        event_type: evtType,
+        mentioned_agent_ids_json: JSON.stringify(mentionedList),
+        coalesced_count: postNos.length,
+        coalesced_post_nos_json: JSON.stringify(postNos),
+        delivery_status: 'pending',
+        attempt_count: 0,
+        next_retry_at: null,
+        last_attempt_at: null,
+        last_http_status: null,
+        last_error: null,
+        dispatched_at: null,
+        acked_at: null,
+        ack_outcome: null,
+        tokens_used: 0,
+        response_post_no: null,
+        ack_note: null,
+        created_at: now,
+        updated_at: now,
+      },
+    });
   }
 
-  return { emitted, delivered, coalesced, retry_queued: retryQueued, budget_restricted: budgetExceeded };
+  let delivered = 0;
+  let retryQueued = 0;
+  if (toDispatch.length > 0) {
+    // Increment ai_wakes_count atomically for actual dispatched wakes (not buffered/skipped)
+    await env.DB.prepare('UPDATE threads SET ai_wakes_count = COALESCE(ai_wakes_count, 0) + ? WHERE id = ?')
+      .bind(toDispatch.length, params.threadId)
+      .run()
+      .catch(() => {});
+
+    // Parallel dispatch cuts multi-agent wake latency from sum(lat) to max(lat)
+    const results = await Promise.allSettled(toDispatch.map(({ evt, hook }) => dispatchEventNow(env, evt, hook)));
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value === 'delivered') delivered++;
+      else retryQueued++;
+    }
+  }
+
+  return {
+    emitted,
+    delivered,
+    coalesced,
+    buffered,
+    retry_queued: retryQueued,
+    budget_restricted: budgetExceeded,
+    wake_cap_restricted: wakeCapRestricted,
+  };
 }
 
 /**

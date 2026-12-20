@@ -1784,8 +1784,22 @@ function bindEvents() {
       $('pendingAttachmentChip').classList.add('hidden'); $('activeExceptionDisplay').textContent = '';
       updateCharCounter();
       toast(`>>${res.post.post_number}${res.auto_pinned ? ' (結論ピン留め＆タスク化)' : ''}${res.idempotent_replay ? ' (重複抑止)' : ''}`, 'ok');
-      await loadThread(res.rolled_over_to || state.currentThreadId);
-      await loadBoardThreads(state.currentBoardId, false);
+      if (!res.rolled_over_to && !res.auto_closed_meeting && res.post) {
+        if (!state.posts.some((p) => p.id === res.post.id)) {
+          state.posts.push({ ...res.post, _flash: true });
+          if (state.threadData?.thread) {
+            state.threadData.thread.post_count = Math.max(Number(state.threadData.thread.post_count || 0), Number(res.post.post_number || 0));
+          }
+          renderPosts();
+        }
+        loadBoardThreads(state.currentBoardId, false).catch(() => {});
+        fetchDeltaPosts().catch(() => {});
+      } else {
+        await Promise.all([
+          loadThread(res.rolled_over_to || state.currentThreadId),
+          loadBoardThreads(state.currentBoardId, false),
+        ]);
+      }
     } catch (err) {
       if (!err.status) {
         state.outbox.push({ path: postPath, idemKey, json: payload });

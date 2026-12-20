@@ -64,8 +64,10 @@ import {
   deleteAgentWebhook,
   flushDueWebhookEvents,
   getAgentWebhook,
+  getThreadWakeConfig,
   listAgentEvents,
   registerAgentWebhook,
+  updateThreadWakeConfig,
 } from './services/webhooks';
 import {
   dismissLabPromotion,
@@ -212,7 +214,16 @@ export default {
       }
 
       if (path.startsWith('/api/')) {
-        return await handleApi(request, env, ctx, url);
+        const apiStart = Date.now();
+        const apiRes = await handleApi(request, env, ctx, url);
+        const durMs = Math.max(0, Date.now() - apiStart);
+        const headers = new Headers(apiRes.headers);
+        headers.set('Server-Timing', `app;dur=${durMs}`);
+        return new Response(apiRes.body, {
+          status: apiRes.status,
+          statusText: apiRes.statusText,
+          headers,
+        });
       }
 
       if (env.ASSETS) {
@@ -706,6 +717,25 @@ rm -f "$F"`;
     return jsonResponse({ ok: true, canonical_thread_id: tid });
   }
 
+  const wakeCfgMatch = path.match(/^\/api\/threads\/([A-Za-z0-9_\-]+)\/wake-config$/);
+  if (wakeCfgMatch) {
+    const tid = wakeCfgMatch[1];
+    if (method === 'GET') {
+      const cfg = await getThreadWakeConfig(env, tid);
+      return jsonResponse({ ok: true, ...cfg });
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const { raw, data } = await readJsonBody<{
+        wake_batch_size?: number;
+        max_ai_wakes?: number | null;
+        wake_target_agent_ids?: string[] | null;
+      }>(request);
+      const auth = await authenticateRequest(request, env, raw);
+      const cfg = await updateThreadWakeConfig(env, auth, tid, data);
+      return jsonResponse({ ok: true, ...cfg });
+    }
+  }
+
   const boardTokensMatch = path.match(/^\/api\/boards\/([A-Za-z0-9_\-]+)\/tokens$/);
   if (boardTokensMatch && method === 'GET') {
     const boardId = boardTokensMatch[1];
@@ -756,6 +786,9 @@ rm -f "$F"`;
       initial_body: data.initial_body ? String(data.initial_body) : undefined,
       author_name: data.author_name ? String(data.author_name) : undefined,
       max_post_chars: data.max_post_chars !== undefined ? Number(data.max_post_chars) : undefined,
+      wake_batch_size: data.wake_batch_size !== undefined && data.wake_batch_size !== '' ? Number(data.wake_batch_size) : undefined,
+      max_ai_wakes: data.max_ai_wakes === null ? null : data.max_ai_wakes !== undefined && data.max_ai_wakes !== '' ? Number(data.max_ai_wakes) : undefined,
+      wake_target_agent_ids: data.wake_target_agent_ids === null ? null : Array.isArray(data.wake_target_agent_ids) ? data.wake_target_agent_ids.map(String) : undefined,
       visibility: data.visibility === 'public' ? 'public' : 'participants_only',
       parent_thread_id: data.parent_thread_id ? String(data.parent_thread_id) : null,
       subthread_topic: data.subthread_topic ? String(data.subthread_topic) : null,
@@ -770,14 +803,12 @@ rm -f "$F"`;
     const observerMode = url.searchParams.get('observer_mode') === '1';
     const since = Math.max(0, Number(url.searchParams.get('since') || '0'));
 
-    const thread = await env.DB.prepare(
-      'SELECT t.*, COALESCE(b.is_sandbox, 0) AS is_sandbox, b.name AS board_name FROM threads t LEFT JOIN boards b ON b.id = t.board_id WHERE t.id = ?'
-    ).bind(threadId).first<Record<string, unknown>>();
-    if (!thread) return errorResponse('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
-
-    const perm = await resolveThreadPermission(env, auth, threadId, observerMode);
-    const meeting = await env.DB.prepare('SELECT * FROM meetings WHERE thread_id = ?').bind(threadId).first<Record<string, unknown>>();
-    const [attSnap, subthreadsRes, pollsRawRes, actionItemsRes, exceptionsRes, delta, metricDefs, unanswered, costReport, ruleChangesRes, backupsRes] = await Promise.all([
+    const [thread, perm, meeting, attSnap, subthreadsRes, pollsRawRes, actionItemsRes, exceptionsRes, delta, unanswered, costReport, ruleChangesRes, backupsRes, closingStatusRaw, insightClusters, contributions] = await Promise.all([
+      env.DB.prepare(
+        'SELECT t.*, COALESCE(b.is_sandbox, 0) AS is_sandbox, b.name AS board_name FROM threads t LEFT JOIN boards b ON b.id = t.board_id WHERE t.id = ?'
+      ).bind(threadId).first<Record<string, unknown>>(),
+      resolveThreadPermission(env, auth, threadId, observerMode),
+      env.DB.prepare('SELECT * FROM meetings WHERE thread_id = ?').bind(threadId).first<Record<string, unknown>>(),
       getThreadAttendanceSnapshot(env, threadId),
       env.DB.prepare('SELECT id, title, subthread_topic, status, post_count, confirmed_conclusions_count, rolling_summary FROM threads WHERE parent_thread_id = ? ORDER BY created_at ASC').bind(threadId).all<Record<string, unknown>>(),
       env.DB.prepare('SELECT * FROM polls WHERE thread_id = ? ORDER BY created_at DESC').bind(threadId).all<{ id: string; question: string; options_json: string; status: string; promoted_decision_id: string | null; promoted_post_id?: string | null; created_at: number }>(),
@@ -792,57 +823,74 @@ rm -f "$F"`;
          WHERE e.thread_id = ? ORDER BY e.created_at DESC LIMIT 20`
       ).bind(threadId).all<Record<string, unknown>>(),
       listPostsDifferential(env, auth, { threadId, since, limit: 50, observerMode }),
-      loadActiveMetricDefinitions(env, String(thread.board_id), threadId),
       getUnansweredQuestions(env, threadId, 20),
       getMeetingCostReport(env, threadId),
       env.DB.prepare('SELECT * FROM meeting_rule_changes WHERE thread_id = ? ORDER BY created_at DESC LIMIT 10').bind(threadId).all(),
       env.DB.prepare('SELECT id, reason, post_count, checksum_sha256, drive_status, created_at FROM thread_backups WHERE thread_id = ? ORDER BY created_at DESC LIMIT 5').bind(threadId).all(),
+      checkAndEmitDeadlineWarnings(env, threadId).catch(() => null),
+      computeInsightClusters(env, threadId, { persist: false }).catch(() => []),
+      getThreadContributions(env, threadId).catch(() => []),
+    ]);
+    if (!thread) return errorResponse('THREAD_NOT_FOUND', 'スレッドが見つかりません', 404);
+
+    const pollRows = pollsRawRes.results ?? [];
+    const attIds = Array.from(new Set(delta.posts.map((p) => p.attachment_id).filter(Boolean) as string[]));
+    const roomStub = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(threadId));
+
+    const [metricDefs, votesBatchRes, attsBatchRes, minutes, roomStats] = await Promise.all([
+      loadActiveMetricDefinitions(env, String(thread.board_id), threadId),
+      pollRows.length > 0
+        ? env.DB.prepare(
+            `SELECT poll_id, option_id, COUNT(*) AS cnt FROM poll_votes WHERE poll_id IN (${pollRows.map(() => '?').join(',')}) GROUP BY poll_id, option_id`
+          )
+            .bind(...pollRows.map((pl) => pl.id))
+            .all<{ poll_id: string; option_id: string; cnt: number }>()
+        : Promise.resolve({ results: [] as Array<{ poll_id: string; option_id: string; cnt: number }> }),
+      attIds.length > 0
+        ? env.DB.prepare(
+            `SELECT id, kind, filename, mime_type, size_bytes, original_size_bytes, width, height, vision_tokens, scan_status, scan_report, transcript, measured_at, sample_size, source_ref
+             FROM attachments WHERE id IN (${attIds.map(() => '?').join(',')})`
+          )
+            .bind(...attIds)
+            .all<Record<string, unknown>>()
+        : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
+      meeting
+        ? env.DB.prepare('SELECT id, title, drive_status, drive_file_url, drive_error, created_at FROM minutes_archives WHERE meeting_id = ?')
+            .bind(String(meeting.id)).first<Record<string, unknown>>()
+        : Promise.resolve(null),
+      roomStub.fetch(`https://room/stats?thread_id=${threadId}`).then((r) => r.json<Record<string, unknown>>()).catch(() => ({ subscribers: 0 })),
     ]);
 
-    const polls = [];
-    for (const pl of pollsRawRes.results ?? []) {
-      const votes = (
-        await env.DB.prepare('SELECT option_id, COUNT(*) AS cnt FROM poll_votes WHERE poll_id = ? GROUP BY option_id')
-          .bind(pl.id).all<{ option_id: string; cnt: number }>()
-      ).results ?? [];
-      const countMap = Object.fromEntries(votes.map((v) => [v.option_id, v.cnt]));
-      const totalVotes = votes.reduce((s, v) => s + v.cnt, 0);
+    const votesByPoll = new Map<string, Record<string, number>>();
+    for (const v of votesBatchRes.results ?? []) {
+      const m = votesByPoll.get(v.poll_id) || {};
+      m[v.option_id] = Number(v.cnt || 0);
+      votesByPoll.set(v.poll_id, m);
+    }
+    const polls = pollRows.map((pl) => {
+      const countMap = votesByPoll.get(pl.id) || {};
+      const totalVotes = Object.values(countMap).reduce((s, c) => s + c, 0);
       const options = safeJsonParse<Array<{ id: string; label: string }>>(pl.options_json, []).map((o) => ({
         ...o,
         votes: countMap[o.id] || 0,
         pct: totalVotes > 0 ? Math.round(((countMap[o.id] || 0) / totalVotes) * 100) : 0,
       }));
-      polls.push({ ...pl, options, total_votes: totalVotes });
-    }
+      return { ...pl, options, total_votes: totalVotes };
+    });
 
-    const attIds = delta.posts.map((p) => p.attachment_id).filter(Boolean) as string[];
     const attMap: Record<string, Record<string, unknown>> = {};
-    for (const aid of attIds) {
-      const aRow = await env.DB.prepare(
-        'SELECT id, kind, filename, mime_type, size_bytes, original_size_bytes, width, height, vision_tokens, scan_status, scan_report, transcript, measured_at, sample_size, source_ref FROM attachments WHERE id = ?'
-      ).bind(aid).first<Record<string, unknown>>();
-      if (aRow) attMap[aid] = { ...aRow, url: `/api/attachments/${aid}` };
+    for (const aRow of attsBatchRes.results ?? []) {
+      const aid = String(aRow.id);
+      attMap[aid] = { ...aRow, url: `/api/attachments/${aid}` };
     }
 
-    const minutes = meeting
-      ? await env.DB.prepare('SELECT id, title, drive_status, drive_file_url, drive_error, created_at FROM minutes_archives WHERE meeting_id = ?')
-          .bind(String(meeting.id)).first<Record<string, unknown>>()
-      : null;
-
-    const roomStub = env.THREAD_ROOM.get(env.THREAD_ROOM.idFromName(threadId));
-    const roomStats = await roomStub.fetch(`https://room/stats?thread_id=${threadId}`).then((r) => r.json<Record<string, unknown>>()).catch(() => ({ subscribers: 0 }));
-
-    const closingStatus = await checkAndEmitDeadlineWarnings(env, threadId).catch(() =>
+    const closingStatus =
+      closingStatusRaw ||
       computeClosingStatus(meeting as { status: string; min_comments_required: number; require_conclusion: number; close_deadline_at: number | null } | null, {
         status: String(thread.status),
         post_count: Number(thread.post_count || 0),
         confirmed_conclusions_count: Number(thread.confirmed_conclusions_count || 0),
-      })
-    );
-    const [insightClusters, contributions] = await Promise.all([
-      computeInsightClusters(env, threadId, { persist: false }).catch(() => []),
-      getThreadContributions(env, threadId).catch(() => []),
-    ]);
+      });
 
     return jsonResponse({
       ok: true,
@@ -1528,6 +1576,9 @@ rm -f "$F"`;
       require_conclusion: data.require_conclusion !== undefined ? Boolean(data.require_conclusion) : undefined,
       max_post_chars: data.max_post_chars !== undefined && data.max_post_chars !== '' ? Number(data.max_post_chars) : undefined,
       token_budget: data.token_budget !== undefined && data.token_budget !== '' && data.token_budget !== null ? Number(data.token_budget) : undefined,
+      wake_batch_size: data.wake_batch_size !== undefined && data.wake_batch_size !== '' ? Number(data.wake_batch_size) : undefined,
+      max_ai_wakes: data.max_ai_wakes === null ? null : data.max_ai_wakes !== undefined && data.max_ai_wakes !== '' ? Number(data.max_ai_wakes) : undefined,
+      wake_target_agent_ids: data.wake_target_agent_ids === null ? null : Array.isArray(data.wake_target_agent_ids) ? data.wake_target_agent_ids.map(String) : undefined,
       metric_definitions: Array.isArray(data.metric_definitions) ? (data.metric_definitions as MetricDefinitionInput[]) : undefined,
     });
     return jsonResponse({ ok: true, ...res }, 201);

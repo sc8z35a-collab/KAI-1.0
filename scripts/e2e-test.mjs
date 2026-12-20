@@ -1266,10 +1266,14 @@ await test('35. Webhook Registration, Masked GET, Body-less HMAC Payload, <10s P
     const sigCheck = verifyWebhookSignature(secret, String(rec.headers['x-kai-signature'] || ''), rec.raw, String(rec.headers['x-kai-timestamp'] || ''));
     assert.equal(sigCheck.valid, true, `Invalid signature: ${sigCheck.reason}`);
 
-    // Payload MUST contain strictly the 6 metadata fields (NO post body!)
-    assert.deepEqual(Object.keys(rec.json).sort(), ['created_at', 'event_id', 'event_type', 'mentioned_agent_ids', 'post_no', 'thread_id']);
+    // Payload MUST contain strictly metadata fields + post range (NO post body!)
+    assert.deepEqual(
+      Object.keys(rec.json).sort(),
+      ['created_at', 'event_id', 'event_type', 'mentioned_agent_ids', 'post_no', 'post_no_end', 'post_no_start', 'post_range', 'thread_id']
+    );
     assert.equal(rec.json.event_type, 'thread_opened');
     assert.equal(rec.json.thread_id, mtg.data.thread.id);
+    assert.equal(rec.json.post_range, '1');
     assert.equal(rec.json.body, undefined);
 
     // Events recovery API returns the event & ack marks it processed with outcome + tokens
@@ -1345,11 +1349,12 @@ await test('36. 60s Same-Thread Coalescing + Exponential Backoff Retry (Max 5 At
       assert.equal(r.status, 201, `Post failed: ${JSON.stringify(r.data)}`);
     }
 
-    assert.equal(okHits, 1, 'Only leading-edge webhook (post #1) should fire immediately inside 60s window');
+    assert.equal(okHits, 1, 'Posts 1-2 trigger 1 immediate batch wake; posts 3-4 coalesce inside 60s window');
     const ag2Events = await req('/api/agents/agent_02/events', { cred: CREDS.ag2 });
     const coalescing = ag2Events.data.events.find((e) => e.thread_id === tid && e.delivery_status === 'coalescing');
-    assert.ok(coalescing, 'Expected coalescing batch event for posts 2, 3, and 4');
-    assert.equal(coalescing.coalesced_count, 3, 'Posts 2, 3, 4 must be merged into 1 coalesced event');
+    assert.ok(coalescing, 'Expected coalescing batch event for posts 3-4');
+    assert.equal(coalescing.coalesced_count, 2, 'Posts 3-4 must be merged into 1 coalesced batch event');
+    assert.equal(coalescing.post_range, '3-4');
 
     // Force flush sends the coalesced batch as ONE webhook call
     const flushed = await req('/api/agents/agent_02/events/flush', {
@@ -2059,6 +2064,139 @@ await test('44. 3000/600 Limits, Auto-Archive, Canonical Threads, Global Wake, O
     obsTypes.every((t) => t === 'conclusion_pinned' || t === 'conflict_detected'),
     `Observer digest must only include conclusion_pinned/conflict_detected, got: ${obsTypes.join(',')}`
   );
+});
+
+await test('45. Continuous 2-Post Batch Wake, Mention Instant Wake, Selectable Targets, Wake Cap & Server-Timing', async () => {
+  // Confirm zero new MCP tools added
+  const toolsRes = await req('/mcp', {
+    method: 'POST',
+    cred: CREDS.ag1,
+    json: { jsonrpc: '2.0', id: 45, method: 'tools/list', params: {} },
+  });
+  assert.equal(toolsRes.status, 200);
+  assert.equal(toolsRes.data.result.tools.length, 40, 'MCP tool count must remain strictly 40');
+
+  // Verify Server-Timing header on API response
+  const stRes = await fetch(`${BASE}/api/boards`, {
+    headers: { Authorization: `Bearer ${CREDS.ag1.key}` },
+  });
+  assert.equal(stRes.status, 200);
+  assert.ok(stRes.headers.get('Server-Timing')?.includes('app;dur='), 'Expected Server-Timing header on /api/*');
+
+  const selHits = [];
+  const unselHits = [];
+  const selSrv = http.createServer((rq, rs) => {
+    const chunks = [];
+    rq.on('data', (c) => chunks.push(c));
+    rq.on('end', () => {
+      selHits.push({ raw: Buffer.concat(chunks).toString('utf8'), headers: rq.headers });
+      rs.writeHead(200);
+      rs.end('ok');
+    });
+  });
+  const unselSrv = http.createServer((rq, rs) => {
+    rq.resume();
+    rq.on('end', () => {
+      unselHits.push(1);
+      rs.writeHead(200);
+      rs.end('ok');
+    });
+  });
+  await new Promise((r) => selSrv.listen(0, '127.0.0.1', r));
+  await new Promise((r) => unselSrv.listen(0, '127.0.0.1', r));
+
+  const gSel = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'BatchTarget45' } });
+  const gUnsel = await req('/api/mcp/generate', { method: 'POST', cred: CREDS.toyo, json: { display_name: 'BatchOther45' } });
+  const selCred = { id: gSel.data.agent.id, key: gSel.data.agent.api_key, secret: gSel.data.agent.hmac_secret };
+  const unselCred = { id: gUnsel.data.agent.id, key: gUnsel.data.agent.api_key, secret: gUnsel.data.agent.hmac_secret };
+  const selSecret = 'batch-secret-45-sel';
+
+  try {
+    await req(`/api/agents/${selCred.id}/webhook`, {
+      method: 'POST',
+      cred: selCred,
+      json: { webhook_url: `http://127.0.0.1:${selSrv.address().port}/webhook`, secret: selSecret, triggers: ['all_posts', 'mentioned_only'] },
+    });
+    await req(`/api/agents/${unselCred.id}/webhook`, {
+      method: 'POST',
+      cred: unselCred,
+      json: { webhook_url: `http://127.0.0.1:${unselSrv.address().port}/webhook`, secret: 'batch-secret-45-unsel', triggers: ['all_posts'] },
+    });
+
+    // Thread with selectable target=[selCred], default wake_batch_size=2, max_ai_wakes=1
+    const th = await req('/api/threads', {
+      method: 'POST',
+      cred: CREDS.toyo,
+      json: {
+        board_id: 'ops',
+        title: '2件バッチ起動・上限検証45',
+        wake_target_agent_ids: [selCred.id],
+        max_ai_wakes: 1,
+        initial_body: '最初の通常投稿です。ここではまだ起動しません。',
+      },
+    });
+    assert.equal(th.status, 201);
+    const tid = th.data.thread.id;
+
+    // 1st post buffered -> 0 webhook wakes!
+    assert.equal(selHits.length, 0, '1st non-mention post must be buffered (0 wakes)');
+    assert.equal(unselHits.length, 0, 'Unselected agent must never be woken');
+
+    // Verify wake-config GET
+    const wc = await req(`/api/threads/${tid}/wake-config`, { cred: CREDS.toyo });
+    assert.equal(wc.status, 200);
+    assert.equal(wc.data.wake_batch_size, 2);
+    assert.equal(wc.data.max_ai_wakes, 1);
+    assert.deepEqual(wc.data.wake_target_agent_ids, [selCred.id]);
+
+    // 2nd post hits threshold=2 -> 1 webhook wake with post_range="1-2" and NO body!
+    const p2 = await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { body: '次の通常投稿です。たまったタイミングでまとめて通知されるか確認します。', skip_rate_limit: true },
+    });
+    assert.equal(p2.status, 201);
+    assert.equal(selHits.length, 1, '2nd non-mention post must trigger exactly 1 wake');
+    assert.equal(unselHits.length, 0, 'Unselected agent must still receive 0 wakes');
+    const firstPayload = JSON.parse(selHits[0].raw);
+    const sigOk = verifyWebhookSignature(selSecret, String(selHits[0].headers['x-kai-signature'] || ''), selHits[0].raw, String(selHits[0].headers['x-kai-timestamp'] || ''));
+    assert.equal(sigOk.valid, true);
+    assert.equal(firstPayload.thread_id, tid);
+    assert.equal(firstPayload.post_no_start, 1);
+    assert.equal(firstPayload.post_no_end, 2);
+    assert.equal(firstPayload.post_range, '1-2');
+    assert.equal(firstPayload.event_type, 'all_posts');
+    assert.equal(firstPayload.body, undefined, 'Webhook payload must never include post body');
+
+    // 3rd & 4th non-mention posts after max_ai_wakes=1 reached -> 0 additional wakes!
+    await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { body: '上限超過後の通常投稿です。設計メモを追記しますが起動はされません。', skip_rate_limit: true },
+    });
+    await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { body: 'さらに上限超過後の通常投稿です。これも通知抑止されます。', skip_rate_limit: true },
+    });
+    assert.equal(selHits.length, 1, 'After max_ai_wakes=1 reached, non-mention posts must NOT wake AI');
+
+    // Explicit @mention bypasses wake cap & wakes immediately on 1 post!
+    const p5 = await req(`/api/threads/${tid}/posts`, {
+      method: 'POST',
+      cred: CREDS.ag1,
+      json: { body: '@BatchTarget45 指名時のみ即時通知されるか検証します。', skip_rate_limit: true },
+    });
+    assert.equal(p5.status, 201);
+    const evAfter = await req(`/api/agents/${selCred.id}/events`, { cred: selCred });
+    const mentionEvt = evAfter.data.events.find((e) => e.thread_id === tid && e.event_type === 'mentioned_only');
+    assert.ok(mentionEvt, 'Explicit mention must bypass wake cap and emit mentioned_only event immediately');
+  } finally {
+    await req(`/api/agents/${selCred.id}/webhook`, { method: 'DELETE', cred: selCred });
+    await req(`/api/agents/${unselCred.id}/webhook`, { method: 'DELETE', cred: unselCred });
+    selSrv.close();
+    unselSrv.close();
+  }
 });
 
 console.log(`\n🎉 ALL ${passed} E2E TESTS PASSED WITH ZERO ERRORS!\n`);

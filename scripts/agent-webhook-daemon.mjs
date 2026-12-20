@@ -153,7 +153,13 @@ export async function processEvent(evt, cfg, state, aiHandler) {
   if (!eventId || !threadId) return { skipped: true, reason: 'invalid_event' };
   if (state.ackedEventIds.includes(eventId)) return { skipped: true, reason: 'already_acked_local', event_id: eventId };
 
-  const since = Number(state.cursors[threadId] ?? 0);
+  const evtStart = Number(evt.post_no_start || evt.post_no || 1);
+  const evtEnd = Number(evt.post_no_end || evt.post_no || evtStart);
+  const postRange = evt.post_range || (evtStart === evtEnd ? String(evtStart) : `${evtStart}-${evtEnd}`);
+  const since =
+    state.cursors[threadId] !== undefined
+      ? Number(state.cursors[threadId])
+      : Math.max(0, evtStart - 1);
   // Fetch ONLY delta posts + rolling summary (NO full thread history!)
   const sync = await fetchDeltaAndSummary({
     baseUrl: cfg.baseUrl,
@@ -168,6 +174,9 @@ export async function processEvent(evt, cfg, state, aiHandler) {
       event_id: evt.event_id,
       thread_id: evt.thread_id,
       post_no: evt.post_no,
+      post_no_start: evtStart,
+      post_no_end: evtEnd,
+      post_range: postRange,
       event_type: evt.event_type,
       mentioned_agent_ids: evt.mentioned_agent_ids || [],
       created_at: evt.created_at,

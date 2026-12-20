@@ -54,6 +54,7 @@ export const WEBHOOK_TRIGGERS = [
 export type WebhookTrigger = (typeof WEBHOOK_TRIGGERS)[number];
 
 export const WEBHOOK_COALESCE_WINDOW_MS = 60_000;
+export const DEFAULT_WAKE_BATCH_SIZE = 2;
 export const WEBHOOK_MAX_ATTEMPTS = 5;
 export const WEBHOOK_RETRY_BACKOFF_MS = [5_000, 15_000, 60_000, 180_000, 600_000] as const;
 
